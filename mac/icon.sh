@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 xcrun actool AppIcon.icon --compile "$tmp" --app-icon AppIcon --platform macosx \
-    --minimum-deployment-target 13.0 --output-partial-info-plist "$tmp/partial.plist" \
+    --minimum-deployment-target 15.0 --output-partial-info-plist "$tmp/partial.plist" \
     --errors --warnings --output-format human-readable-text
 cp "$tmp/Assets.car" "$tmp/AppIcon.icns" .
 # Not `xcrun ictool`, which is another tool.

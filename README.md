@@ -14,9 +14,19 @@ macOS keeps recently used folders in memory, and a walk is fast then: about 4 se
 
 A walk never downloads files from iCloud, follows links, crosses into another volume or changes when a file was last opened.
 
+## Install
+
+You need macOS 15 or later on Apple silicon.
+
+1. Download `findanyfile.zip` from the [latest release](https://github.com/0xAHC/findanyfile/releases/latest), unzip it and move `findanyfile.app` to Applications.
+2. Open it. The app isn't notarized by Apple, so macOS blocks it the first time: go to System Settings > Privacy & Security, scroll down and click **Open Anyway**.
+3. In the app, click **Open Settings…** and give it Full Disk Access. Without it, results are partial.
+
+After an update you may have to give Full Disk Access again.
+
 ## Build
 
-You need macOS on Apple silicon, the Xcode Command Line Tools and [Blood](https://github.com/anomalyco/blood) 0.0.25.
+You need macOS 15 or later on Apple silicon, the Xcode Command Line Tools and [Blood](https://github.com/anomalyco/blood) 0.0.25.
 
 `./build.sh` makes `build/findanyfile.app`, signed ad hoc. `SIGN_ID="Developer ID…" ./build.sh` signs with another identity; an ad hoc build may lose its Full Disk Access grant each time it is rebuilt.
 
