@@ -1,6 +1,6 @@
-<img src="mac/AppIcon.png" width="128" alt="">
+<p align="center"><img src="mac/AppIcon.png" width="160" alt="Find Any File icon"></p>
 
-# Find Any File, in Blood
+<h1 align="center">Find Any File, in Blood</h1>
 
 A small macOS app, written in Blood, that finds files and folders on every local disk by name, date, size, kind, tag, content and more, and shows them as a folder tree. By default it looks everywhere, including hidden files and the contents of packages.
 
@@ -59,3 +59,7 @@ Bold names are matches. Grey folders only lead to one, so they can be hidden but
 - Without Full Disk Access macOS hides some folders and asks about others. A search can wait for the answer.
 - The window says how many folders could not be read.
 - Quitting during a delete waits for that delete to finish.
+
+## License
+
+[MIT](LICENSE)
