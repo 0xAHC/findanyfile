@@ -1,4 +1,4 @@
-<img src="mac/AppIcon.svg" width="128" alt="">
+<img src="mac/AppIcon.png" width="128" alt="">
 
 # Find Any File, in Blood
 
@@ -22,7 +22,7 @@ You need macOS on Apple silicon, the Xcode Command Line Tools and [Blood](https:
 
 Then open `build/findanyfile.app` and use its **Open Settings…** button to give it Full Disk Access.
 
-`mac/icon.sh` rebuilds the icon from `mac/AppIcon.svg`.
+`mac/icon.sh` rebuilds the icon from `mac/AppIcon.icon`, which opens in Icon Composer. It needs Xcode.
 
 `blood test` runs the tests. `blood run findanyfile.check.main -- [--in VOLUME] [--paths] RULE...` searches without a window, with rules such as `"Name Contains report"` and `"Size More 10 MB"`; the names are those in `rules.blood`.
 

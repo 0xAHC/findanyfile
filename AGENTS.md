@@ -9,7 +9,7 @@ blood test          # inner loop
 blood check         # before finishing, with lint
 blood lint          # keep at 0 findings, advice included
 ./build.sh          # build/findanyfile.app
-mac/icon.sh         # only after editing mac/AppIcon.svg; commit the .icns too
+mac/icon.sh         # only after editing mac/AppIcon.icon; commit what it writes
 blood run findanyfile.check.main -- [--in VOLUME] [--paths] "Name Contains report"
 ```
 
