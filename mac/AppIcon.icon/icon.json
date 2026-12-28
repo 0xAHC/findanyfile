@@ -37,6 +37,11 @@
     {
       "layers": [
         {
+          "glass": false,
+          "image-name": "blackhole.svg",
+          "name": "blackhole"
+        },
+        {
           "image-name": "lens.svg",
           "name": "lens",
           "glass": true
