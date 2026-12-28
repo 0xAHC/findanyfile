@@ -1,0 +1,439 @@
+/// The window: rules, status, tree, and the actions for the selection.
+namespace findanyfile
+
+priv const TOP_H: f32 = 52.0
+/// Room for the window's own buttons.
+priv const LIGHTS_W: f32 = 88.0
+priv const STATUS_H: f32 = 28.0
+priv const NOTE_H: f32 = 22.0
+priv const BANNER_H: f32 = 40.0
+priv const BOTTOM_H: f32 = 80.0
+priv const EDGE: f32 = 14.0
+
+priv struct Look {
+    bg: ui.Color
+    panel: ui.Color
+    field: ui.Color
+    line: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    faint: ui.Color
+    accent: ui.Color
+    picked: ui.Color
+    danger: ui.Color
+    warn: ui.Color
+    theme: ui.tokens.Theme
+}
+
+priv fn c(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn look(dark: bool) -> Look {
+    if dark {
+        Look {
+            bg: c(0x1e1e1e), panel: c(0x282828), field: c(0x38383a), line: c(0x3a3a3c), text: c(0xf2f2f2), muted: c(0xa0a0a5)
+            faint: c(0x77777c), accent: c(0x0a6cdf), picked: c(0x46464a), danger: c(0xff6961), warn: c(0xf0b24a), theme: .Dark
+        }
+    } else {
+        Look {
+            bg: c(0xffffff), panel: c(0xf4f4f5), field: c(0xffffff), line: c(0xd9d9dc), text: c(0x1d1d1f), muted: c(0x6a6a6f)
+            faint: c(0x8e8e93), accent: c(0x0a6cdf), picked: c(0xdcdce0), danger: c(0xc9302c), warn: c(0x9a6200), theme: .Light
+        }
+    }
+}
+
+/// The value field of a rule.
+pub fn value_id(rule: u64) -> ui.Id { ui.key("root").child("main").child("rules").child("rule").index(rule).child("value") }
+pub fn list_id() -> ui.Id { ui.key("root").child("main").child("results") }
+pub fn cancel_id() -> ui.Id {
+    ui.key("root").child("confirm").child("center").child("middle").child("panel").child("actions").child("cancel")
+}
+
+/// The height left for the tree in a window `h` points high.
+pub fn list_height(s: State, h: f32, has_notes: bool) -> f32 {
+    let used = rules_height(s) + STATUS_H + BOTTOM_H
+        + (if has_notes { NOTE_H } else { 0.0 })
+        + (if s.full_access { 0.0 } else { BANNER_H })
+        + (if s.error is .Some(_) { BANNER_H } else { 0.0 })
+    std.num.max(h - used, ROW_H)
+}
+
+/// `text` shortened with `…` to fit `width`, keeping both ends when `middle`, else the start.
+priv fn fit(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32, middle: bool) -> str {
+    let full = v.measure_text(text, font)
+    if full <= width || full <= 0.0 { return text.clone() }
+    let keep = (text.len().to_f32() * std.num.max(width - 16.0, 0.0) / full).to_u64()
+    if middle {
+        let head = text.floor_char_boundary(keep / 2)
+        let tail = text.floor_char_boundary(text.len() - keep / 2)
+        "${text[0..head]}…${text[tail..]}"
+    } else {
+        "${text[0..text.floor_char_boundary(keep)]}…"
+    }
+}
+
+/// The icon for a node: folders and file types share theirs, apps show their own.
+priv fn icon_name(n: Node, path: str) -> str {
+    let name = n.name
+    if n.dir { return if name.ends_with(".app") { path.clone() } else { "folder" } }
+    let at = name.len()
+    while at > 0 {
+        at -= 1
+        if name.byte(at) == '.' { return std.text.ascii_lower_str(name[at + 1..].clone()) }
+    }
+    "data"
+}
+
+priv fn button(mut v: ui.View<Msg>, k: Look, key: str, label: str, enabled: bool, ink: ui.Color, move msg: Msg) {
+    sized_button(mut v, k, key, label, enabled, ink, .Hug, move msg)
+}
+
+priv fn wide_button(mut v: ui.View<Msg>, k: Look, key: str, label: str, enabled: bool, move msg: Msg) {
+    sized_button(mut v, k, key, label, enabled, k.text, .Fixed(GO_W), move msg)
+}
+
+priv fn sized_button(mut v: ui.View<Msg>, k: Look, key: str, label: str, enabled: bool, ink: ui.Color, w: ui.Sizing, move msg: Msg) {
+    let font = ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center)
+    let base = ui.Style {
+        font, radius: 6.0, pad: ui.Insets.xy(10.0, 5.0), bg: .Some(k.field), border_w: 1.0, border: .Some(k.line), color: .Some(ink)
+    }
+    if enabled {
+        let st = v.style(ui.Style {
+            hover_bg: .Some(ui.Color.over_srgb(k.field, k.text, 0.08))
+            pressed_bg: .Some(ui.Color.over_srgb(k.field, k.text, 0.16))
+            focus_for: v.scope_id().child(key)
+            ..base
+        })
+        v.button_box(key, label, w, .Fixed(26.0), st, move msg)
+    } else {
+        let st = v.style(ui.Style { opacity: 0.4, ..base })
+        v.text_box(key, label, w, .Fixed(26.0), st)
+        v.describe(ui.DISABLED, "")
+    }
+}
+
+/// A rule's row, below the first.
+priv const RULE_H: f32 = 34.0
+/// The message under a rule that makes no sense.
+priv const PROBLEM_H: f32 = 20.0
+priv const FIELD_W: f32 = 176.0
+priv const OP_W: f32 = 166.0
+priv const GO_W: f32 = 68.0
+priv const RULE_GAP: f32 = 8.0
+
+priv fn problem_of(s: State, i: u64) -> str { if i < s.problems.len() { s.problems[i].clone() } else { "" } }
+
+/// The first row lines up with the window's buttons; with others below, it ends where they expect.
+priv fn row_height(s: State, i: u64) -> f32 {
+    if i > 0 { RULE_H } else if s.rules.len() > 1 { TOP_H / 2.0 + RULE_H / 2.0 } else { TOP_H }
+}
+
+/// Where row `i` starts, or with the number of rules, where they all end.
+priv fn rule_top(s: State, i: u64) -> f32 {
+    let y: f32 = 0.0
+    for r in 0..i {
+        y += row_height(s, r)
+        if problem_of(s, r) != "" { y += PROBLEM_H }
+    }
+    y
+}
+
+priv fn rules_height(s: State) -> f32 { rule_top(s, s.rules.len()) + (if s.rules.len() > 1 { 8.0 } else { 0.0 }) }
+
+/// A button that opens a menu.
+priv fn popup(mut v: ui.View<Msg>, k: Look, key: str, label: str, name: str, w: ui.Sizing, move msg: Msg) {
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let st = v.style(ui.Style {
+        radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), bg: .Some(k.field), border_w: 1.0, border: .Some(k.line)
+        hover_bg: .Some(ui.Color.over_srgb(k.field, k.text, 0.06)), focus_for: v.scope_id().child(key), clip_children: true
+    })
+    v.row(key, ui.Box { w, h: .Fixed(28.0), align: .Center, gap: 4.0, style: st }) { mut v =>
+        v.text("label", label, v.style(ui.Style { font, color: .Some(k.text) }))
+        v.space()
+        v.system_symbol("arrows", "chevron.up.chevron.down", 11.0, 9.0, 2u8, .Color { color: k.muted })
+    }
+    v.on_click(move msg)
+    v.describe(0u8, name)
+}
+
+priv fn small_button(mut v: ui.View<Msg>, k: Look, key: str, symbol: str, name: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 6.0, bg: .Some(k.field), border_w: 1.0, border: .Some(k.line)
+        hover_bg: .Some(ui.Color.over_srgb(k.field, k.text, 0.08)), focus_for: v.scope_id().child(key)
+    })
+    v.row(key, ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.system_symbol("symbol", symbol, 12.0, 10.0, 2u8, .Color { color: k.text })
+    }
+    v.on_click(move msg)
+    v.describe(0u8, name)
+}
+
+priv fn draw_rule(s: State, k: Look, i: u64, mut v: ui.View<Msg>) {
+    let r = s.rules[i]
+    let id = r.id
+    let row_h = row_height(s, i)
+    let middle = if i == 0 { TOP_H / 2.0 } else { RULE_H / 2.0 }
+    // Menus open just under their button.
+    let below = rule_top(s, i) + middle + 18.0
+    let why = problem_of(s, i)
+    // Twice the middle less the height is what it takes to centre the row there.
+    let lead = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: middle * 2.0 - row_h, right: 0.0, bottom: 0.0 } })
+    v.row_at("rule", id, ui.Box { h: .Fixed(row_h), align: .Center, gap: RULE_GAP, style: lead }) { mut v =>
+        popup(mut v, k, "field", r.field.title(), "Rule", .Fixed(FIELD_W), .OpenMenu { id, menu: .Field, x: LIGHTS_W, y: below })
+        if r.field.ops().len() > 1 {
+            popup(mut v, k, "op", op_title(r.field, r.op), "Condition", .Fixed(OP_W), .OpenMenu { id, menu: .Op, x: LIGHTS_W + FIELD_W + RULE_GAP, y: below })
+        } else {
+            let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+            v.text("op", op_title(r.field, r.op), v.style(ui.Style { font, color: .Some(k.muted) }))
+        }
+        match r.input() {
+            .Text => {
+                let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+                let ink = v.style(ui.Style {
+                    font, color: .Some(if r.value == "" { k.muted } else { k.text }), bg: .Some(k.field), radius: 6.0, border_w: 1.0
+                    border: .Some(if why != "" { k.danger } else { k.line }), pad: ui.Insets.xy(8.0, 5.0)
+                })
+                v.field("value", r.hint(), r.value, ui.FieldSpec { h: .Fixed(28.0), font: .Some(font), style: ink }) { move value => .SetValue { id, value: move value } }
+                v.on_key(.Enter, ui.Mods {}, .Search)
+                v.on_key(.Down, ui.Mods {}, .ToList)
+            }
+            .Kind => popup(mut v, k, "value", kinds()[r.kind].title, "Kind", .Fill, .OpenMenu {
+                id, menu: .Kind, x: LIGHTS_W + FIELD_W + OP_W + RULE_GAP * 2.0, y: below
+            })
+            .File => popup(mut v, k, "value", if r.value == "" { "Choose a script…" } else { volume_name(r.value) }, "Script", .Fill, .ChooseFile(id))
+            .None => v.space()
+        }
+        small_button(mut v, k, "less", "minus", "Remove rule", .DropRule(id))
+        small_button(mut v, k, "more", "plus", "Add rule", .AddRule { after: id })
+        if i > 0 {
+            v.spacer("go", .Fixed(GO_W), .Fixed(1.0))
+        } else if s.phase == .Running {
+            wide_button(mut v, k, "stop", "Stop", true, .Stop)
+        } else {
+            wide_button(mut v, k, "go", "Search", s.can_search(), .Search)
+        }
+    }
+    if why != "" {
+        let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+        let st = v.style(ui.Style { pad: ui.Insets { left: FIELD_W + OP_W + RULE_GAP * 2.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+        v.row_at("problem", id, ui.Box { h: .Fixed(PROBLEM_H), align: .Start, style: st }) { mut v =>
+            let room = v.width() - LIGHTS_W - EDGE - FIELD_W - OP_W - RULE_GAP * 2.0
+            v.text("why", fit(mut v, why, small, room, false), v.style(ui.Style { font: small, color: .Some(k.danger) }))
+            v.describe_live_polite()
+        }
+    }
+}
+
+priv fn draw_rules(s: State, k: Look, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets { left: LIGHTS_W, top: 0.0, right: EDGE, bottom: 0.0 } })
+    v.col("rules", ui.Box { h: .Fixed(rules_height(s)), style: bar }) { mut v =>
+        for i in 0..s.rules.len() { draw_rule(s, k, i, mut v) }
+    }
+}
+
+priv fn draw_notices(s: State, k: Look, notes: str, width: f32, mut v: ui.View<Msg>) {
+    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let bar = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(EDGE, 0.0) })
+    v.row("status", ui.Box { h: .Fixed(STATUS_H), align: .Center, gap: 8.0, style: bar }) { mut v =>
+        let room = width - EDGE * 2.0 - (if s.hidden.is_empty() { 0.0 } else { 190.0 })
+        let line = fit(mut v, s.status(), small, room, false)
+        v.text("line", line, v.style(ui.Style { font: small, color: .Some(k.muted) }))
+        v.describe_live_polite()
+        v.space()
+        if !s.hidden.is_empty() {
+            v.text("hidden", "${s.hidden.len()} hidden", v.style(ui.Style { font: small, color: .Some(k.muted) }))
+            let link = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center), color: .Some(k.text), radius: 5.0
+                bg: .Some(k.field), border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(8.0, 2.0) })
+            v.button_box("unhide", "Show All", .Hug, .Fixed(20.0), link, .ShowHidden)
+        }
+    }
+    if notes != "" {
+        v.row("notes", ui.Box { h: .Fixed(NOTE_H), align: .Start, style: bar }) { mut v =>
+            let line = fit(mut v, notes, small, width - EDGE * 2.0, false)
+            v.text("line", line, v.style(ui.Style { font: small, color: .Some(k.warn) }))
+        }
+    }
+    if !s.full_access {
+        banner(mut v, k, "access", "Without Full Disk Access, macOS hides some folders and asks about others.", k.warn, width, "Open Settings…", .OpenSettings)
+    }
+    if s.error is .Some(why) { banner(mut v, k, "error", why, k.danger, width, "Dismiss", .DismissError) }
+}
+
+priv fn banner(mut v: ui.View<Msg>, k: Look, key: str, text: str, ink: ui.Color, width: f32, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(k.panel, ink, 0.12)), pad: ui.Insets.xy(EDGE, 0.0) })
+    v.row(key, ui.Box { h: .Fixed(BANNER_H), align: .Center, gap: 10.0, style: st }) { mut v =>
+        let font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        let line = fit(mut v, text, font, width - EDGE * 2.0 - 130.0, false)
+        v.text("text", line, v.style(ui.Style { font, color: .Some(ink) }))
+        v.space()
+        button(mut v, k, "do", label, true, k.text, move msg)
+    }
+}
+
+priv fn draw_row(s: State, k: Look, row: Row, picked: bool, width: f32, mut v: ui.View<Msg>) {
+    let n = s.tree.nodes[row.node]
+    let path = s.tree.path(row.node)
+    let strong = picked && s.list_focus
+    let white = ui.Color.from_rgb(0xffffff, 1.0)
+    let ink = if strong { white } else if n.hit { k.text } else { k.muted }
+    let dim = if strong { white.with_alpha(0.8) } else { k.faint }
+    let left = LIST_PAD + row.depth.to_f32() * INDENT
+    let bg: Option<ui.Color> = if strong { .Some(k.accent) } else if picked { .Some(k.picked) } else { .None }
+    let st = v.style(ui.Style {
+        bg, radius: 5.0, clip_children: true, opacity: if s.busy.contains(path) { 0.45 } else { 1.0 }
+        pad: ui.Insets { left, top: 0.0, right: 16.0, bottom: 0.0 }
+    })
+    v.row_at("node", row.node.to_u64(), ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 5.0, style: st }) { mut v =>
+        if n.kids.is_empty() {
+            v.spacer("arrow", .Fixed(11.0), .Fixed(11.0))
+        } else {
+            v.system_symbol("arrow", if n.open { "chevron.down" } else { "chevron.right" }, 11.0, 9.0, 2u8, .Color { color: dim })
+        }
+        v.icon("icon", icon_name(n, path), ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: if n.hit { 1.0 } else { 0.6 } } })
+        // A finding's own row counts what is inside it, not itself.
+        let inside = (if n.hit { n.count - 1u32 } else { n.count }).to_u64()
+        let font = ui.Font.sized(13.0, if n.hit { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+        let room = width - left - 120.0 - (if s.show_sizes { 80.0 } else { 0.0 })
+        let name = fit(mut v, s.tree.label(row), font, room, true)
+        v.text("name", name, v.style(ui.Style { font, color: .Some(ink) }))
+        if inside > 0 { v.text("count", grouped(inside), v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(dim) })) }
+        if s.show_sizes && n.hit {
+            v.space()
+            // Some of a folder may be unreadable; then it holds at least this much.
+            let words = if s.tree.sizes.lookup(row.node) is .Some(m) { "${if m.partial { "≥ " } else { "" }}${size_text(m.bytes)}" } else { "…" }
+            v.text("size", words, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(dim) }))
+        }
+    }
+    v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+/// The message for a key pressed while the results have focus.
+pub fn list_key(key: ui.KeyIn, mods: ui.Mods, repeat: bool) -> Option<Msg> {
+    let act: Key = match key {
+        .Up => .Up
+        .Down => .Down
+        .Left => .Left
+        .Right => .Right
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Home => .Home
+        .End => .End
+        .Space => .Preview
+        .Backspace => if mods.cmd && mods.opt { .Delete } else if mods.cmd { .Trash } else { .Hide }
+        .Char { ch } => if ch == 'r' && mods == (ui.Mods { cmd: true }) { .Reveal } else { return .None }
+        _ => return .None
+    }
+    let one_shot = match act { .Preview | .Trash | .Delete | .Hide | .Reveal => true, _ => false }
+    // A held key must not run through the list removing things.
+    if one_shot && repeat { return .None }
+    let expected: ui.Mods = match act {
+        .Trash | .Reveal => ui.Mods { cmd: true }
+        .Delete => ui.Mods { cmd: true, opt: true }
+        _ => ui.Mods {}
+    }
+    if mods != expected { return .None }
+    .Some(.Act(act))
+}
+
+priv fn draw_list(s: State, k: Look, width: f32, mut v: ui.View<Msg>) {
+    let clip = v.style(ui.Style { bg: .Some(k.bg), clip_children: true })
+    v.stack("results", ui.Box { h: .Fixed(s.list_h), style: clip }) { mut v =>
+        let total = s.tree.rows.len()
+        if total == 0 {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let words = match s.phase {
+                    .Idle => ""
+                    .Running => "Searching…"
+                    _ => if s.tree.count() == 0 && s.hidden.is_empty() { "Nothing found" } else { "Nothing to show" }
+                }
+                v.text("words", words, v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_REGULAR, .Center), color: .Some(k.faint) }))
+            }
+        } else {
+            let first = std.num.min((s.scroll / ROW_H).to_u64(), total - 1)
+            let end = std.num.min(first + (s.list_h / ROW_H).to_u64() + 2, total)
+            let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_H - s.scroll, sticky: .None, count: total }
+            let picked = s.selected_row()
+            v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+                for i in first..end { draw_row(s, k, s.tree.rows[i], picked == .Some(i), width, mut v) }
+            }
+            if s.max_scroll() > 0.0 { draw_scroll_bar(s, k, mut v) }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button, clicks } => if button == .Left { .Send(.Press { x: e.x, y: e.y, clicks }) } else { .Pass }
+            .Wheel { dy, .. } => .Send(.Wheel(dy))
+            .Key { key, repeat } => if list_key(key, e.mods, repeat) is .Some(m) { .Send(m) } else { .Pass }
+            .Focus => .Send(.ListFocus(true))
+            .Blur => .Send(.ListFocus(false))
+            _ => .Pass
+        }
+    }
+}
+
+priv fn draw_scroll_bar(s: State, k: Look, mut v: ui.View<Msg>) {
+    let thumb_h = std.num.max(s.list_h * s.list_h / (s.list_h + s.max_scroll()), 28.0)
+    let at = (s.list_h - thumb_h) * s.scroll / s.max_scroll()
+    v.row("bar", ui.Box { h: .Fill }) { mut v =>
+        v.space()
+        v.col("track", ui.Box { w: .Fixed(12.0), h: .Fill, align: .Center }) { mut v =>
+            v.on_drag { e =>
+                if e.kind is .End | .Cancel { .None }
+                else { .Some(.ScrollTo(ui.clamp01((e.y - e.rect.y - thumb_h / 2.0) / (e.rect.h - thumb_h)))) }
+            }
+            v.spacer("above", .Fixed(1.0), .Fixed(at))
+            v.rect("thumb", ui.Box { w: .Fixed(6.0), h: .Fixed(thumb_h), style: v.style(ui.Style { radius: 3.0, bg: .Some(k.text.with_alpha(0.32)) }) })
+        }
+    }
+}
+
+priv fn draw_bottom(s: State, k: Look, width: f32, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets { left: EDGE, top: 8.0, right: EDGE, bottom: 10.0 } })
+    v.col("bottom", ui.Box { h: .Fixed(BOTTOM_H), gap: 8.0, style: bar }) { mut v =>
+        let target = s.target()
+        let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+        let words = match target {
+            .Some(id) => one_line(s.tree.path(id))
+            .None => "Nothing selected"
+        }
+        let line = fit(mut v, words, font, width - EDGE * 2.0, true)
+        v.text_box("path", line, .Fill, .Fixed(18.0), v.style(ui.Style { font, color: .Some(if target is .Some(_) { k.text } else { k.faint }) }))
+        v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let any = target is .Some(_)
+            let removable = s.can_remove()
+            button(mut v, k, "look", "Quick Look  Space", any, k.text, .Act(.Preview))
+            button(mut v, k, "reveal", "Show in Finder  ⌘R", any, k.text, .Act(.Reveal))
+            button(mut v, k, "hide", "Hide  ⌫", any, k.text, .Act(.Hide))
+            v.space()
+            button(mut v, k, "trash", "Move to Trash  ⌘⌫", removable, k.text, .Act(.Trash))
+            button(mut v, k, "delete", "Delete…  ⌥⌘⌫", removable, k.danger, .Act(.Delete))
+        }
+    }
+}
+
+pub fn draw(s: State, notes: str, mut v: ui.View<Msg>) {
+    let k = look(s.dark)
+    let width = v.width()
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(k.bg) }) }) { mut v =>
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .ToField)
+            if s.phase == .Running { v.key(.Escape, ui.Mods {}, .Stop) }
+            draw_rules(s, k, mut v)
+            draw_notices(s, k, notes, width, mut v)
+            draw_list(s, k, width, mut v)
+            draw_bottom(s, k, width, mut v)
+        }
+        if s.confirm is .Some(path) {
+            ui.kit.dialog(mut v, "confirm", true, "Delete immediately?", k.theme, .CancelDelete) { mut v =>
+                let text = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(k.text) })
+                v.text("path", one_line(path), text)
+                let muted = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(k.muted) })
+                v.text("why", "This can’t be undone. A folder is deleted with everything in it.", muted)
+                v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.space()
+                    button(mut v, k, "cancel", "Cancel", true, k.text, .CancelDelete)
+                    button(mut v, k, "delete", "Delete", true, k.danger, .ConfirmDelete)
+                }
+            }
+        }
+    }
+}

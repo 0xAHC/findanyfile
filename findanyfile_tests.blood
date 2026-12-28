@@ -1,0 +1,483 @@
+namespace findanyfile
+
+// ---- helpers ----
+
+/// The rows as text: indentation, label, `*` on a match, and the matches in the subtree.
+priv fn shown(t: Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in t.rows {
+        let n = t.nodes[row.node]
+        let line = ""
+        for _i in 0..row.depth { line.push("  ") }
+        let mark = if n.hit { "*" } else { "" }
+        line.push("${t.label(row)}$mark ${n.count}")
+        out.push(move line)
+    }
+    out
+}
+
+priv fn tree_of(files: Vec<str>) -> Tree {
+    let t = Tree.new()
+    for f in files { let _ = t.add(f, false) }
+    t.layout()
+    t
+}
+
+priv fn running(query: str) -> State {
+    let s = State.new()
+    s.update(.SetValue { id: 1, value: query.clone() })
+    s.update(.Search)
+    s.acts.clear()
+    s.receive(.Volumes { generation: s.generation, volumes: [
+        Volume { path: "/", name: "System", kind: "apfs", plan: .Search }
+        Volume { path: "/Volumes/B", name: "B", kind: "hfs", plan: .TimeMachine }
+    ] })
+    s
+}
+
+priv fn files(paths: Vec<str>) -> Vec<Group> {
+    [Group { folder: std.path.parent(p) ?? "", items: [Item { name: volume_name(p), dir: false }] } for p in paths]
+}
+
+priv fn feed(mut s: State, paths: Vec<str>) {
+    s.receive(.Found { generation: s.generation, groups: files(paths) })
+    s.settle()
+}
+
+priv fn pick(mut s: State, path: str) {
+    let .Some(id) = s.tree.find(path) else { return }
+    s.selected = id
+}
+
+priv fn picked_path(s: State) -> str { if s.target() is .Some(id) { s.tree.path(id) } else { "" } }
+
+// ---- tree ----
+
+test "a chain of folders that only lead on shares one row" {
+    let t = tree_of(["/Users/me/Library/a.txt", "/Users/me/Library/b.txt"])
+    assert shown(t) == ["Users/me/Library 2", "  a.txt* 1", "  b.txt* 1"]
+}
+
+test "a match in the middle of a chain gets its own row" {
+    let t = Tree.new()
+    let _ = t.add("/a/b/c/d/x", false)
+    let _ = t.add("/a/b/c", true)
+    t.layout()
+    assert shown(t) == ["a/b 2", "  c* 2", "    d 1", "      x* 1"]
+}
+
+test "folders come first, then names without regard to case" {
+    let t = Tree.new()
+    for p in ["/d/b", "/d/A", "/d/C"] { let _ = t.add(p, false) }
+    let _ = t.add("/d/z", true)
+    t.layout()
+    assert shown(t) == ["d 4", "  z* 1", "  A* 1", "  b* 1", "  C* 1"]
+}
+
+test "the same path counts once" {
+    let t = Tree.new()
+    assert t.add("/a/x", false)
+    assert !t.add("/a/x", false)
+    assert t.count() == 1
+}
+
+test "removing a match prunes the folders that led only to it" {
+    let t = tree_of(["/a/b/x", "/a/c/y"])
+    let .Some(id) = t.find("/a/b/x") else { assert false; return }
+    assert t.remove(id) == [Hit { path: "/a/b/x", dir: false }]
+    t.layout()
+    assert shown(t) == ["a/c 1", "  y* 1"]
+    assert t.find("/a/b") is .None
+    // It can come back.
+    assert t.add("/a/b/x", false)
+    assert t.count() == 2
+}
+
+test "removing a matched folder takes the matches inside and keeps a matched parent" {
+    let t = Tree.new()
+    let _ = t.add("/p", true)
+    let _ = t.add("/p/q", true)
+    let _ = t.add("/p/q/r", false)
+    let .Some(id) = t.find("/p/q") else { assert false; return }
+    assert t.remove(id).len() == 2
+    t.layout()
+    assert shown(t) == ["p* 1"]
+}
+
+test "ancestors can never be removed, whether chained or alone" {
+    let t = Tree.new()
+    let _ = t.add("/a/b/x", false)
+    let _ = t.add("/a/b/m", true)
+    for p in ["/", "/a", "/a/b"] {
+        let .Some(id) = t.find(p) else { assert false; return }
+        assert !t.can_remove(id)
+    }
+    for p in ["/a/b/x", "/a/b/m"] {
+        let .Some(id) = t.find(p) else { assert false; return }
+        assert t.can_remove(id)
+        let _ = t.remove(id)
+        assert !t.can_remove(id)
+    }
+    assert !t.can_remove(NONE)
+}
+
+test "control characters stay on one line" { assert one_line("Icon\r") == "Icon " }
+
+// ---- state ----
+
+test "trash and delete ignore an ancestor row" {
+    let s = running("x")
+    feed(mut s, ["/a/b/x"])
+    pick(mut s, "/a/b")
+    assert !s.can_remove()
+    s.update(.Act(.Trash))
+    s.update(.Act(.Delete))
+    assert s.acts.is_empty() && s.confirm is .None
+}
+
+test "delete asks first and nothing else gets through meanwhile" {
+    let s = running("x")
+    feed(mut s, ["/a/x1", "/a/x2"])
+    pick(mut s, "/a/x1")
+    s.update(.Act(.Delete))
+    assert s.confirm == .Some("/a/x1") && s.acts.is_empty()
+    s.update(.Act(.Trash))
+    s.update(.Act(.Down))
+    s.update(.Search)
+    assert s.acts.is_empty() && picked_path(s) == "/a/x1"
+    s.update(.CancelDelete)
+    assert s.confirm is .None && s.acts.is_empty()
+    s.update(.Act(.Delete))
+    s.update(.ConfirmDelete)
+    assert s.acts == [Act.Remove { how: .Delete, path: "/a/x1" }]
+    // Already on its way.
+    s.update(.Act(.Trash))
+    assert s.acts.len() == 1
+}
+
+test "a finished removal leaves the tree and a late result cannot restore it" {
+    let s = running("x")
+    feed(mut s, ["/a/x1", "/a/x2"])
+    pick(mut s, "/a/x1")
+    s.update(.Act(.Trash))
+    s.receive(.Removed { how: .Trash, path: "/a/x1", error: .None })
+    assert s.tree.count() == 1 && picked_path(s) == "/a/x2" && s.busy.is_empty()
+    feed(mut s, ["/a/x1"])
+    assert s.tree.count() == 1
+}
+
+test "a failed removal keeps the item and shows why" {
+    let s = running("x")
+    feed(mut s, ["/a/x1"])
+    pick(mut s, "/a/x1")
+    s.update(.Act(.Trash))
+    s.receive(.Removed { how: .Trash, path: "/a/x1", error: .Some("Permission denied") })
+    assert s.tree.count() == 1 && s.can_remove()
+    assert (s.error ?? "").contains("Permission denied")
+}
+
+test "hide covers a subtree and later searches, and Show All brings it back" {
+    let s = running("x")
+    feed(mut s, ["/a/b/x1", "/a/b/x2", "/c/x3"])
+    pick(mut s, "/a/b")
+    s.update(.Act(.Hide))
+    assert s.tree.count() == 1 && s.hidden.len() == 1
+    feed(mut s, ["/a/b/x4", "/a/bb/x5"])
+    assert s.tree.count() == 2
+    s.update(.Search)
+    feed(mut s, ["/a/b/x1"])
+    assert s.tree.count() == 0
+    s.receive(.Volumes { generation: s.generation, volumes: [] })
+    s.update(.ShowHidden)
+    assert s.tree.count() == 1 && s.hidden.is_empty()
+}
+
+test "streaming keeps the selection, its place on screen, and closed folders closed" {
+    let s = running("x")
+    let many = ["/m/f/x$i" for i in 100..160]
+    feed(mut s, many)
+    feed(mut s, ["/z/x1", "/z/x2"])
+    s.update(.Resized(240.0))
+    pick(mut s, "/z")
+    s.update(.Act(.Left))
+    pick(mut s, "/m/f/x130")
+    s.update(.Wheel(ROW_H * 28.0))
+    let .Some(before) = s.selected_row() else { assert false; return }
+    let y = before.to_f32() * ROW_H - s.scroll
+    feed(mut s, ["/b/x1", "/m/a/x0", "/z/x3"])
+    let .Some(after) = s.selected_row() else { assert false; return }
+    assert after > before && picked_path(s) == "/m/f/x130"
+    assert after.to_f32() * ROW_H - s.scroll == y
+    let .Some(z) = s.tree.find("/z") else { assert false; return }
+    assert !s.tree.nodes[z].open && s.tree.nodes[z].count == 3u32
+}
+
+test "results of an older or stopped search are dropped" {
+    let s = running("x")
+    s.receive(.Found { generation: s.generation - 1, groups: files(["/old"]) })
+    assert s.tree.count() == 0
+    s.update(.Stop)
+    feed(mut s, ["/late"])
+    assert s.tree.count() == 0 && !s.is_complete() && s.status().contains("incomplete")
+}
+
+test "only a full walk of every volume counts as complete" {
+    for (end, complete) in [
+        (End.Complete(Gaps {}), true), (End.Complete(Gaps { unread: 2 }), false), (End.Complete(Gaps { unchecked: 1 }), false)
+        (End.Complete(Gaps { cloud: 1 }), false), (End.Failed { code: 5 }, false),
+    ] {
+        let s = running("x")
+        s.receive(.Ended { generation: s.generation, index: 0, end })
+        assert s.phase == .Done && s.is_complete() == complete
+        let plain = !s.status().contains("incomplete") && !s.status().contains("couldn’t") && !s.status().contains("cloud")
+        assert plain == complete
+    }
+}
+
+test "skipped and failed volumes are named" {
+    let s = running("x")
+    s.receive(.Ended { generation: s.generation, index: 0, end: .Failed { code: 5 } })
+    let notes = s.notes { _c => "broken" }
+    assert notes.contains("System (broken)") && notes.contains("B (Time Machine)")
+}
+
+test "a search stops at its limit and says so" {
+    let s = State.new()
+    s.update(.SetValue { id: 1, value: "x" })
+    s.update(.AddRule { after: 1 })
+    s.update(.SetField { id: 2, field: .Amount })
+    s.update(.SetValue { id: 2, value: "2" })
+    s.update(.Search)
+    s.acts.clear()
+    s.receive(.Volumes { generation: s.generation, volumes: [Volume { path: "/", name: "System", kind: "apfs", plan: .Search }] })
+    feed(mut s, ["/a/x1", "/a/x2", "/a/x3"])
+    assert s.tree.count() == 2 && s.limited && s.phase == .Done && !s.is_complete()
+    assert s.status().contains("limit") && s.acts == [Act.Cancel]
+    feed(mut s, ["/a/x4"])
+    assert s.tree.count() == 2
+}
+
+test "a script's failures make the results incomplete and show" {
+    let s = running("x")
+    s.receive(.ScriptFailed { generation: s.generation, count: 3, why: "boom" })
+    s.receive(.Ended { generation: s.generation, index: 0, end: .Complete(Gaps {}) })
+    assert !s.is_complete() && s.notes({ _c => "" }).contains("failed on 3 items: boom")
+}
+
+// ---- editing rules ----
+
+test "options go in once, conditions as often as wanted" {
+    let s = State.new()
+    s.update(.AddRule { after: 1 })
+    s.update(.AddRule { after: 2 })
+    s.update(.SetField { id: 2, field: .Depth })
+    s.update(.SetField { id: 3, field: .Depth })
+    assert s.rules[1].field == .Depth && s.rules[2].field == .Name
+    for g in field_groups() { for f in g { assert s.can_choose(3, f) == (f != .Depth) } }
+    s.update(.SetField { id: 3, field: .Size })
+    s.update(.SetField { id: 1, field: .Size })
+    assert s.rules[0].field == .Size && s.rules[2].field == .Size
+    let .Some((entries, now)) = s.menu_entries(3, .Field) else { assert false; return }
+    assert now is .Some(i) && entries[i] == MenuEntry.Choice { title: "File size", enabled: true }
+    assert entries.contains(.Choice { title: "Limit folder depth", enabled: false })
+}
+
+test "every line of the field menu chooses the field it names" {
+    let s = State.new()
+    let .Some((entries, _now)) = s.menu_entries(1, .Field) else { assert false; return }
+    let chosen: u64 = 0
+    for i in 0..entries.len() {
+        s.pick_line(1, .Field, i)
+        let title = match entries[i] { .Choice { title, .. } => title.clone(), .Line => continue }
+        assert s.rules[0].field.title() == title
+        chosen += 1
+    }
+    assert chosen == 22
+}
+
+test "rules come and go, and the last one only empties" {
+    let s = State.new()
+    s.update(.SetValue { id: 1, value: "x" })
+    s.update(.AddRule { after: 1 })
+    assert s.rules.len() == 2 && s.focus == .Rule(2)
+    s.update(.DropRule(1))
+    assert s.rules.len() == 1 && s.rules[0].id == 2
+    s.update(.SetField { id: 2, field: .Size })
+    s.update(.DropRule(2))
+    assert s.rules == [Rule { id: 2 }]
+}
+
+test "a rule that makes no sense says so, starts nothing and leaves the results" {
+    let s = running("x")
+    feed(mut s, ["/a/x1"])
+    s.update(.Stop)
+    s.acts.clear()
+    s.update(.SetOp { id: 1, op: .Regex })
+    s.update(.SetValue { id: 1, value: "a(" })
+    let generation = s.generation
+    s.update(.Search)
+    assert s.acts.is_empty() && s.generation == generation && s.tree.count() == 1
+    assert s.problems.len() == 1 && s.problems[0].contains("RegEx")
+    s.update(.SetValue { id: 1, value: "a" })
+    assert s.problems[0] == ""
+    s.update(.Search)
+    assert s.generation == generation + 1
+}
+
+test "changing rules leaves the results alone until the next search" {
+    let s = running("x")
+    feed(mut s, ["/a/x1"])
+    s.update(.SetValue { id: 1, value: "other" })
+    s.update(.AddRule { after: 1 })
+    assert s.tree.count() == 1 && s.searched == "x"
+}
+
+test "blank rules are left out and only a condition can start a search" {
+    let s = State.new()
+    s.update(.Search)
+    assert s.acts.is_empty()
+    s.update(.SetField { id: 1, field: .Amount })
+    s.update(.SetValue { id: 1, value: "5" })
+    assert !s.can_search()
+    s.update(.AddRule { after: 1 })
+    s.update(.AddRule { after: 2 })
+    s.update(.SetField { id: 3, field: .Size })
+    s.update(.SetValue { id: 3, value: "1 MB" })
+    s.update(.Search)
+    let sent = s.acts[s.acts.len() - 1]
+    let .Start { rules, .. } = sent else { assert false; return }
+    assert [r.id for r in rules] == [1, 3]
+}
+
+test "sizes are asked for what is on screen, a few at a time" {
+    let s = State.new()
+    s.update(.SetValue { id: 1, value: "x" })
+    s.update(.AddRule { after: 1 })
+    s.update(.SetField { id: 2, field: .FolderSizes })
+    s.update(.Search)
+    s.receive(.Volumes { generation: s.generation, volumes: [Volume { path: "/", name: "System", kind: "apfs", plan: .Search }] })
+    feed(mut s, ["/a/x$i" for i in 0..9])
+    s.acts.clear()
+    s.measure_visible()
+    s.measure_visible()
+    assert s.acts.len() == 4
+    s.receive(.Measured { generation: s.generation, path: "/a/x0", size: .Some(Measured { bytes: 7 }) })
+    s.receive(.Measured { generation: s.generation, path: "/a/x1", size: .None })
+    s.measure_visible()
+    assert s.acts.len() == 6 && s.tree.sizes.len() == 1
+}
+
+test "sizes read as Finder writes them" {
+    for (n, text) in [(1u64, "1 byte"), (999u64, "999 bytes"), (1000u64, "1 KB"), (1_250_000u64, "1.2 MB"), (12_345_678u64, "12 MB"), (2_000_000_000u64, "2.0 GB")] {
+        assert size_text(n) == text
+    }
+}
+
+test "numbers are grouped" { assert grouped(7) == "7" && grouped(999) == "999" && grouped(1234567) == "1,234,567" }
+
+// ---- keys ----
+
+test "removal keys need their exact modifiers and ignore key repeat" {
+    let cmd = ui.Mods { cmd: true }
+    let opt_cmd = ui.Mods { cmd: true, opt: true }
+    assert list_key(.Backspace, cmd, false) == .Some(.Act(.Trash))
+    assert list_key(.Backspace, opt_cmd, false) == .Some(.Act(.Delete))
+    assert list_key(.Backspace, ui.Mods {}, false) == .Some(.Act(.Hide))
+    assert list_key(.Backspace, cmd, true) is .None
+    assert list_key(.Backspace, ui.Mods { cmd: true, shift: true }, false) is .None
+    assert list_key(.Space, ui.Mods {}, false) == .Some(.Act(.Preview))
+}
+
+// ---- volumes ----
+
+priv fn mount(path: str, from: str, kind: str, local: bool = true) -> Mount {
+    Mount { path: path.clone(), from: from.clone(), kind: kind.clone(), local }
+}
+
+test "volumes: pseudo file systems and snapshots go, backups and network are skipped by name" {
+    let plan = plan_volumes([
+        mount("/", "/dev/disk3s1s1", "apfs"),
+        mount("/dev", "devfs", "devfs"),
+        mount("/System/Volumes/Data", "/dev/disk3s5", "apfs"),
+        mount("/System/Volumes/Data/home", "map auto_home", "autofs"),
+        mount("/Volumes/.timemachine/local", "com.apple.TimeMachine.2026-01-01.local@/dev/disk3s5", "apfs"),
+        mount("/Volumes/.timemachine/b", "com.apple.TimeMachine.2026-01-01.backup@/dev/disk7s2", "apfs"),
+        mount("/Volumes/Backup", "/dev/disk7s2", "apfs"),
+        mount("/Volumes/Old", "/dev/disk9s2", "apfs"),
+        mount("/Volumes/Data", "/dev/disk8s2", "hfs"),
+        mount("/Volumes/nas", "//me@nas/x", "smbfs", false),
+    ], ["/Volumes/Old"])
+    assert ["${v.path} ${v.plan}" for v in plan] == [
+        "/ ${Plan.Search}", "/System/Volumes/Data ${Plan.Search}", "/Volumes/Backup ${Plan.TimeMachine}"
+        "/Volumes/Old ${Plan.TimeMachine}", "/Volumes/Data ${Plan.Search}", "/Volumes/nas ${Plan.Network}"
+    ]
+}
+
+test "the mounts of this Mac decode" {
+    provide { Darwin } {
+        let mounts = list_mounts()?
+        assert mounts.len() >= 2
+        assert [m.path.clone() for m in mounts].contains("/")
+    }
+}
+
+// ---- catalog records ----
+
+priv fn put32(mut b: Vec<u8>, v: u32) { for i in 0..4u32 { b.push((v >> (i * 8u32)).to_u8()) } }
+priv fn put64(mut b: Vec<u8>, v: u64) { for i in 0..8u64 { b.push(((v >> (i * 8)) & 0xff).to_u8()) } }
+
+priv fn put_record(mut b: Vec<u8>, name: str, kind: u32, id: u64, parent: u64) {
+    let padded = (name.len() + 1 + 3) / 4 * 4
+    put32(mut b, 40u32 + padded.to_u32())
+    put32(mut b, 36u32)
+    put32(mut b, name.len().to_u32() + 1u32)
+    put64(mut b, 0x1c_0100_000fu64)
+    put32(mut b, kind)
+    put64(mut b, id)
+    put64(mut b, parent)
+    for c in std.bytes.of_str(name) { b.push(c) }
+    for _i in name.len()..padded { b.push(0u8) }
+}
+
+test "records decode, one after another" {
+    let raw: Vec<u8> = []
+    put_record(mut raw, "café.txt", 1u32, 77, 5)
+    put_record(mut raw, "Dir", 2u32, 78, 5)
+    let found: Vec<Found> = []
+    assert parse_found(raw, 2, { _n => true }, mut found)
+    assert found == [
+        Found { name: "café.txt", fsid: 0x1c_0100_000fu64, kind: DT_REG, id: 77, parent: 5 },
+        Found { name: "Dir", fsid: 0x1c_0100_000fu64, kind: DT_DIR, id: 78, parent: 5 },
+    ]
+}
+
+test "a cut or damaged record is reported, never read past" {
+    let raw: Vec<u8> = []
+    put_record(mut raw, "one", 1u32, 1, 2)
+    let whole = raw.len()
+    put_record(mut raw, "two", 1u32, 3, 2)
+    for cut in whole..raw.len() {
+        let found: Vec<Found> = []
+        assert !parse_found(raw[0..cut], 2, { _n => true }, mut found) && found.len() == 1
+    }
+    let damage: Vec<(u64, u8)> = [(0, 0u8), (0, 255u8), (4, 250u8), (8, 250u8)]
+    for (at, v) in damage {
+        let bad = raw.clone()
+        bad[at] = v
+        let found: Vec<Found> = []
+        assert !parse_found(bad, 2, { _n => true }, mut found) && found.is_empty()
+    }
+}
+
+
+test "a long search without full access mentions that macOS may be asking" {
+    let s = running("x")
+    s.full_access = false
+    s.started_ns = 1
+    s.now_ns = 9_000_000_000
+    assert !s.status().contains("asking")
+    s.now_ns = 11_000_000_000
+    assert s.status().contains("asking")
+    s.full_access = true
+    assert !s.status().contains("asking")
+}

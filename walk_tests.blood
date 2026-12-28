@@ -1,0 +1,233 @@
+/// The engine on a small tree of real files, made for each test and removed after it.
+namespace findanyfile
+
+/// The tests' tree: what each rule should and shouldn't find.
+priv fn make_tree(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for d in ["docs/deep/deeper", "Tool.app/Contents", ".hidden/inner", "flagged", ".Trash", "locked", "links"] { std.sys.Fs.make_dir_all("$root/$d")? }
+    for (path, text) in [
+        ("docs/report.txt", "The quick brown fox"), ("docs/Report draft.txt", "lazy dog"), ("docs/deep/r\u{e9}sum\u{e9}.md", "caf\u{e9} au lait")
+        ("docs/deep/deeper/bottom.log", "line one\nERROR 42 here\nend"), ("Tool.app/Contents/tool.txt", "inside a package"), (".hidden/inner/secret.txt", "fox")
+        ("flagged/plain.txt", "fox in a flagged folder"), (".Trash/old.txt", "fox"), ("locked/no.txt", "fox"), ("links/first.bin", "0123456789")
+        ("page.html", "<b>the fox</b>"), ("photo.jpg", "x"), ("tagged.txt", ""), ("empty", "")
+    ] { std.sys.write_text("$root/$path", text)? }
+    sh("/bin/ln", ["$root/links/first.bin", "$root/links/second.bin"])?
+    sh("/bin/ln", ["-s", "..", "$root/links/loop"])?
+    sh("/bin/ln", ["-s", "$root/docs/report.txt", "$root/links/soft.txt"])?
+    sh("/usr/bin/mkfifo", ["$root/pipe.txt"])?
+    sh("/usr/bin/chflags", ["hidden", "$root/flagged"])?
+    sh("/usr/bin/touch", ["-t", "202001021530", "$root/docs/report.txt"])?
+    // The tags "Holiday" (green) and "Work", and the comment "Ask Marie", as Finder writes them.
+    sh("/usr/bin/xattr", ["-wx", "com.apple.metadata:_kMDItemUserTags", "62706c6973743030a2010259486f6c696461790a3254576f726b080b15000000000000010100000000000000030000000000000000000000000000001a", "$root/tagged.txt"])?
+    sh("/usr/bin/xattr", ["-wx", "com.apple.metadata:kMDItemFinderComment", "62706c69737430305941736b204d61726965080000000000000101000000000000000100000000000000000000000000000012", "$root/tagged.txt"])?
+    sh("/bin/chmod", ["000", "$root/locked"])?
+}
+
+priv fn sh(program: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// Searches below `root` and returns what it found, relative and sorted, and what it couldn't look at.
+priv fn search(root: str, rules: Vec<Rule>) -> (Vec<str>, Gaps) needs { Darwin, std.tasks.Tasks, std.sys.Process } {
+    let desk = Desk.new()
+    desk.current.store(1, .Release)
+    let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+    search_team(desk, events, 1, rules, [Volume { path: root.clone(), name: "", kind: "apfs", plan: .Search }], Team { volumes: [0], workers: 4 })
+    let found: Vec<str> = []
+    let gaps = Gaps { unread: 999 }
+    while true {
+        let .Ok(e) = events.try_recv() else { break }
+        match e {
+            .Found { groups, .. } => for g in groups { for i in g.items { found.push("${g.folder}/${i.name}"[root.len() + 1..].clone()) } }
+            .Ended { end, .. } => if end is .Complete(g) { gaps = g }
+            .ScriptFailed { why, .. } => found.push("script: $why")
+            _ => {}
+        }
+    }
+    std.sync.Channel.release(move events)
+    found.sort()
+    (found, gaps)
+}
+
+/// Makes the tree, hands it to `body` and takes it down.
+priv fn with_tree(body: (str) -> () fails E) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, E } {
+    let dir = std.r#test.TempDir.with_prefix("findanyfile")?
+    let root = dir.path().clone()
+    defer std.r#test.TempDir.close_quiet(move dir)
+    make_tree(root)?
+    defer unlock(root)
+    body(root)?
+}
+
+priv fn unlock(root: str) needs { std.sys.Process } {
+    let done: Option<()> = try sh("/bin/chmod", ["755", "$root/locked"])
+    assert done is .Some(_)
+}
+
+test "each rule finds its files in a real tree" {
+    provide { std.sys.Host, Darwin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_tree() { root =>
+            let cases: Vec<(Vec<Rule>, Vec<str>)> = [
+                ([rule(.Name, .Contains, "report")], ["docs/Report draft.txt", "docs/report.txt"])
+                ([rule(.Name, .Is, "resume.md")], ["docs/deep/r\u{e9}sum\u{e9}.md"])
+                ([rule(.Name, .Ends, ".bin")], ["links/first.bin", "links/second.bin"])
+                ([rule(.Kind, .Yes, "")], ["photo.jpg"])
+                ([rule(.Size, .Equal, "10")], ["links/first.bin", "links/second.bin"])
+                ([rule(.Modified, .On, "2020-01-02")], ["docs/report.txt"])
+                ([rule(.Modified, .On, "2020-01-02 15:30")], ["docs/report.txt"])
+                ([rule(.Modified, .Before, "2020-01-02")], [])
+                ([rule(.Tag, .Is, "work")], ["tagged.txt"]), ([rule(.Tag, .Pattern, "*")], ["tagged.txt"])
+                ([rule(.Tag, .Contains, "hol"), rule(.Tag, .Contains, "wor")], ["tagged.txt"])
+                ([rule(.Tag, .Contains, "hol wor")], [])
+                ([rule(.Tag, .Lacks, "work"), rule(.Name, .Begins, "tag")], [])
+                ([rule(.Comments, .Contains, "marie")], ["tagged.txt"])
+                ([rule(.Folders, .Is, "deep"), rule(.Extension, .Is, "log")], ["docs/deep/deeper/bottom.log"])
+                ([rule(.Folders, .Lacks, "docs"), rule(.Extension, .Is, "txt"), rule(.Content, .Phrase, "FOX")], [".Trash/old.txt", ".hidden/inner/secret.txt", "flagged/plain.txt"])
+                ([rule(.Path, .Regex, "deep/[^/]+$")], ["docs/deep/deeper", "docs/deep/r\u{e9}sum\u{e9}.md"])
+                ([rule(.Content, .Phrase, "quick BROWN")], ["docs/report.txt"])
+                ([rule(.Content, .Phrase, "CAFE\u{301} AU")], ["docs/deep/r\u{e9}sum\u{e9}.md"])
+                ([rule(.Content, .Regex, "^error \\d+")], ["docs/deep/deeper/bottom.log"])
+                ([rule(.Content, .Lacks, "fox"), rule(.Extension, .Is, "txt")], ["Tool.app/Contents/tool.txt", "docs/Report draft.txt", "tagged.txt"])
+                ([rule(.Depth, .To, "1"), rule(.Extension, .AnyIs, "txt html jpg")], ["page.html", "photo.jpg", "pipe.txt", "tagged.txt"])
+                ([rule(.Depth, .To, "2"), rule(.Name, .Contains, "report")], ["docs/Report draft.txt", "docs/report.txt"])
+                ([rule(.Packages, .Exclude, ""), rule(.Name, .Contains, "tool")], ["Tool.app"])
+                ([rule(.Packages, .Only, "")], ["Tool.app/Contents", "Tool.app/Contents/tool.txt"])
+                ([rule(.Invisibles, .Exclude, ""), rule(.Content, .Phrase, "fox")], ["docs/report.txt", "page.html"])
+                ([rule(.Invisibles, .Only, "")], [".Trash", ".Trash/old.txt", ".hidden", ".hidden/inner", ".hidden/inner/secret.txt", "flagged", "flagged/plain.txt"])
+                ([rule(.Trash, .Exclude, ""), rule(.Name, .Is, "old.txt")], []), ([rule(.Trash, .Only, "")], [".Trash/old.txt"])
+                (
+                    [
+                        rule(.Name, .Contains, "report"), rule(.Name, .Lacks, "draft"), rule(.Modified, .After, "2019-12-31"), rule(.Modified, .Before, "2020-01-03")
+                        rule(.Size, .More, "5"), rule(.Size, .Less, "1 KB"), rule(.Content, .Phrase, "fox")
+                    ],
+                    ["docs/report.txt"],
+                )
+            ]
+            for (rules, want) in cases {
+                let (found, gaps) = search(root, rules)
+                // At depth 1 the locked folder is a result, not a place to look.
+                let unread: u64 = if rules[0] == rule(.Depth, .To, "1") { 0 } else { 1 }
+                if found != want || gaps != (Gaps { unread }) {
+                    dbg([(op_title(r.field, r.op), r.value.clone()) for r in rules])
+                    dbg(found)
+                    dbg(gaps)
+                    assert false
+                }
+            }
+        }?
+    }
+}
+
+test "every shape of thing has its kind" {
+    provide { std.sys.Host, Darwin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_tree() { root =>
+            let kind = Vec.new<(str, Vec<str>)>()
+            kind.push(("Symbolic link", ["links/loop", "links/soft.txt"]))
+            kind.push(("Package", ["Tool.app"]))
+            kind.push(("Application", ["Tool.app"]))
+            kind.push(("Folder", [".Trash", ".hidden", ".hidden/inner", "Tool.app/Contents", "docs", "docs/deep", "docs/deep/deeper", "flagged", "links", "locked"]))
+            for (title, want) in kind {
+                let .Some(k) = std.slice.find_index(kinds(), { k => k.title == title }) else { assert false; return }
+                assert search(root, [Rule { id: 1, field: .Kind, op: .Yes, kind: k }]).0 == want
+            }
+        }?
+    }
+}
+
+test "a match where two windows meet is found, in every encoding" {
+    provide { std.sys.Host, Darwin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_tree() { root =>
+            let window: u64 = 1024 * 1024
+            for (name, at) in [("a.big", window - 4), ("b.big", window - 1), ("c.big", window), ("d.big", window * 2 - 64 * 1024 - 3), ("e.big", window * 3 - 5)] {
+                let raw = Vec.filled<u8>(window * 3 + 50, '.')
+                let i = at
+                for c in b"needle" { raw[i] = c; i += 1 }
+                std.sys.Fs.write("$root/$name", raw)?
+            }
+            // UTF-16, with and without a byte order mark.
+            for (name, mark) in [("f.big", true), ("g.big", false)] {
+                let raw: Vec<u8> = if mark { [0xFFu8, 0xFEu8] } else { [] }
+                while raw.len() < window - 5 { raw.push('.'); raw.push(0u8) }
+                for c in b"needle" { raw.push(c); raw.push(0u8) }
+                std.sys.Fs.write("$root/$name", raw)?
+            }
+            let all = ["${n}.big" for n in ["a", "b", "c", "d", "e", "f", "g"]]
+            assert search(root, [rule(.Extension, .Is, "big"), rule(.Content, .Phrase, "Needle")]).0 == all
+            assert search(root, [rule(.Extension, .Is, "big"), rule(.Content, .Lacks, "Needle")]).0.is_empty()
+            // A RegEx needs the mark to know the text is UTF-16.
+            assert search(root, [rule(.Extension, .Is, "big"), rule(.Content, .Regex, "ne+dle")]).0 == all.slice(0, 6)
+            // No line ends inside these files, so nothing starts one but their beginning.
+            assert search(root, [rule(.Extension, .Is, "big"), rule(.Content, .Regex, "^needle")]).0.is_empty()
+        }?
+    }
+}
+
+test "text inside zip and Office files" {
+    provide { std.sys.Host, Darwin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_tree() { root =>
+            let doc = zip.Archive.new()
+            doc.put("word/document.xml", "<w:p><w:r><w:t>Annual re</w:t></w:r><w:r><w:t>venue</w:t></w:r></w:p>", .Deflated)?
+            doc.put("word/media/image.bin", "annual revenue in a picture", .Stored)?
+            std.sys.Fs.write("$root/plan.docx", doc.to_bytes())?
+            std.sys.Fs.write("$root/broken.zip", std.bytes.of_str("PK\x03\x04 nonsense"))?
+            let (found, gaps) = search(root, [rule(.Content, .Phrase, "annual revenue")])
+            assert found == ["plan.docx"] && gaps == (Gaps { unread: 1, unchecked: 1 })
+            assert search(root, [rule(.Content, .Phrase, "picture")]).0.is_empty()
+        }?
+    }
+}
+
+test "scripts decide by exit status, and get odd names whole" {
+    provide { std.sys.Host, Darwin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_tree() { root =>
+            let odd = "a \"b\" $$(touch hacked) 'c'\n;.odd"
+            std.sys.write_text("$root/$odd", "")?
+            std.sys.write_text("$root/plain.odd", "")?
+            std.sys.write_text("$root/yes.sh", "#!/bin/sh\n[ \"$$1\" = \"$root/plain.odd\" ] && exit 1\n[ -e \"$$1\" ]\n")?
+            std.sys.write_text("$root/bad.sh", "#!/bin/sh\necho went wrong >&2\nexit 3\n")?
+            std.sys.write_text("$root/not.sh", "#!/bin/sh\n")?
+            sh("/bin/chmod", ["755", "$root/yes.sh", "$root/bad.sh"])?
+            let ext = rule(.Extension, .Is, "odd")
+            assert search(root, [ext.clone(), rule(.Script, .Yes, "$root/yes.sh")]).0 == [odd]
+            assert search(root, [ext.clone(), rule(.Script, .No, "$root/yes.sh")]).0 == ["plain.odd"]
+            let failed = search(root, [ext.clone(), rule(.Script, .Yes, "$root/bad.sh")]).0
+            assert !failed.is_empty() && std.slice.all(failed, { f => f == "script: went wrong" })
+            assert std.slice.all(search(root, [ext, rule(.Script, .No, "$root/not.sh")]).0, { f => f.starts_with("script: it could not run") })
+            assert !exists("$root/hacked")
+        }?
+    }
+}
+
+test "sizes count a hard link once and go through no link" {
+    provide { std.sys.Host, Darwin } {
+        with_tree() { root =>
+            assert measure("$root/links", { => true }) == .Some(Measured { bytes: 10 })
+            assert measure("$root/links/first.bin", { => true }) == .Some(Measured { bytes: 10 })
+            assert measure("$root/locked", { => true }) == .Some(Measured { partial: true })
+            assert measure("$root/none", { => true }) is .None && measure("$root/docs", { => false }) is .None
+        }?
+    }
+}
+
+test "a search that was called off sends nothing" {
+    provide { std.sys.Host, Darwin, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_tree() { root =>
+            let desk = Desk.new()
+            desk.current.store(2, .Release)
+            let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+            let volumes: Vec<Volume> = [Volume { path: root.clone(), name: "", kind: "apfs", plan: .Search }]
+            search_team(desk, events, 1, [rule(.Name, .Contains, "report")], volumes, Team { volumes: [0], workers: 2 })
+            assert events.try_recv() is .Err(_)
+            std.sync.Channel.release(move events)
+        }?
+    }
+}
+
+test "the scan takes over only from a walk that would take longer" {
+    let all: u64 = 2_600_000
+    // Cached, half cached, and every folder from disk.
+    assert !scan_is_faster(all, 600_000, 600_000) && !scan_is_faster(all, 600_000, 120_000) && scan_is_faster(all, 100_000, 50_000)
+    // Nearly done, stuck, and a volume that doesn't say how much it holds.
+    assert !scan_is_faster(all, 2_500_000, 0) && scan_is_faster(all, 1_000_000, 0) && !scan_is_faster(0, 0, 0)
+}

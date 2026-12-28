@@ -1,0 +1,550 @@
+/// The search rules: what a row can say, whether what was typed makes sense, and the tests it
+/// becomes. All rules must hold. Pure: the system's text folding and time zone are passed in.
+namespace findanyfile
+
+@derive(Copy, Eq, Show)
+pub enum Field {
+    Name, Extension, BaseName, Modified, Created, Opened, Size, Kind, Tag, Comments, Content, Path, Folders, Script
+    CaseNames, AccentNames, Invisibles, Packages, Trash, Depth, Amount, FolderSizes
+}
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Contains, Phrase, Begins, Ends, Is, Lacks, Words, Pattern, AnyContains, AnyBegins, AnyEnds, AnyIs, Regex, NotRegex
+    On, Since, Until, After, Before, Within, Today, Yesterday
+    Less, More, Equal
+    Yes, No
+    Include, Exclude, Only
+    To
+}
+
+@derive(Eq, Show)
+pub struct Rule {
+    pub id: u64
+    pub field: Field = .Name
+    pub op: Op = .Contains
+    pub value: str = ""
+    /// Which of `kinds()`, for a Kind rule.
+    pub kind: u64 = 0
+}
+
+/// The rule fields in menu order, in groups.
+pub fn field_groups() -> Vec<Vec<Field>> {
+    [
+        [.Name, .Extension, .BaseName], [.Modified, .Created, .Opened], [.Size, .Kind, .Tag, .Comments]
+        [.Content, .Path, .Folders, .Script], [.CaseNames, .AccentNames, .Invisibles, .Packages, .Trash]
+        [.Depth, .Amount, .FolderSizes]
+    ]
+}
+
+/// Whether a field sets how the search runs, which only makes sense once.
+pub fn Field.is_option(f: Field) -> bool {
+    f is .CaseNames | .AccentNames | .Invisibles | .Packages | .Trash | .Depth | .Amount | .FolderSizes
+}
+
+pub fn Field.title(f: Field) -> str {
+    match f {
+        .Name => "Name", .Extension => "Extension", .BaseName => "Name without extension"
+        .Modified => "Date modified", .Created => "Date created", .Opened => "Date last opened"
+        .Size => "File size", .Kind => "Kind", .Tag => "Tag", .Comments => "Comments"
+        .Content => "File content", .Path => "Path", .Folders => "Folder names", .Script => "Script"
+        .CaseNames => "Case-sensitive names", .AccentNames => "Diacritic-sensitive names"
+        .Invisibles => "Invisibles", .Packages => "Package contents", .Trash => "Trash contents"
+        .Depth => "Limit folder depth", .Amount => "Limit amount", .FolderSizes => "Calculate folder sizes"
+    }
+}
+
+/// The operators a field offers, its default first.
+pub fn Field.ops(f: Field) -> Vec<Op> {
+    match f {
+        .Name | .Extension | .BaseName | .Tag | .Comments | .Path | .Folders => [
+            .Contains, .Phrase, .Begins, .Ends, .Is, .Lacks, .Words, .Pattern
+            .AnyContains, .AnyBegins, .AnyEnds, .AnyIs, .Regex, .NotRegex
+        ]
+        .Modified | .Created | .Opened => [.On, .Since, .Until, .After, .Before, .Within, .Today, .Yesterday]
+        .Size => [.More, .Less, .Equal]
+        .Kind => [.Yes, .No]
+        .Content => [.Phrase, .Lacks, .Regex, .NotRegex]
+        .Script => [.Yes, .No]
+        .CaseNames | .AccentNames | .FolderSizes => [.Yes, .No]
+        .Invisibles | .Packages | .Trash => [.Exclude, .Only, .Include]
+        .Depth | .Amount => [.To]
+    }
+}
+
+pub fn op_title(f: Field, op: Op) -> str {
+    match op {
+        .Contains => "contains", .Phrase => "contains exactly", .Begins => "begins with", .Ends => "ends with"
+        .Is => "is", .Lacks => "does not contain", .Words => "contains words", .Pattern => "matches pattern"
+        .AnyContains => "contains any of", .AnyBegins => "begins with any of", .AnyEnds => "ends with any of"
+        .AnyIs => "is any of", .Regex => "matches RegEx", .NotRegex => "does not match RegEx"
+        .On => "is", .Since => "is on or after", .Until => "is on or before", .After => "is after", .Before => "is before"
+        .Within => "is within the last", .Today => "is today", .Yesterday => "is yesterday"
+        .Less => "is less than", .More => "is greater than", .Equal => "equals"
+        .Yes => match f { .Kind => "is", .Script => "matches", _ => "Yes" }
+        .No => match f { .Kind => "is not", .Script => "does not match", _ => "No" }
+        .Include => "are included", .Exclude => "are excluded", .Only => "are exclusively shown", .To => "to"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Input { Text, Kind, File, None }
+
+/// What a rule needs next to its operator.
+pub fn Rule.input(r: Rule) -> Input {
+    match r.field {
+        .Kind => .Kind
+        .Script => .File
+        .CaseNames | .AccentNames | .Invisibles | .Packages | .Trash | .FolderSizes => .None
+        _ => if r.op is .Today | .Yesterday { .None } else { .Text }
+    }
+}
+
+/// What to type, shown while the value is empty.
+pub fn Rule.hint(r: Rule) -> str {
+    match r.op {
+        .Pattern => "Use * for anything"
+        .AnyContains | .AnyBegins | .AnyEnds | .AnyIs => "Separate choices with spaces"
+        .Regex | .NotRegex => "Regular expression"
+        .Within => "7 days"
+        .On | .Since | .Until | .After | .Before => "YYYY-MM-DD"
+        .Less | .More | .Equal => "10 MB"
+        .To => if r.field == .Depth { "Levels" } else { "Items" }
+        _ => match r.field { .Name => "File name", .Content => "Text", _ => r.field.title() }
+    }
+}
+
+/// `r` with another field, keeping what still fits.
+pub fn Rule.with_field(r: Rule, field: Field) -> Rule {
+    let ops = field.ops()
+    let same = Rule { id: r.id, field, op: r.op }
+    let op = if !field.is_option() && !r.field.is_option() && ops.contains(r.op) { r.op } else { ops[0] }
+    let next = Rule { op, ..same }
+    if next.hint() == r.hint() || (field.takes_text() && r.field.takes_text()) { next.value = r.value.clone() }
+    next
+}
+
+priv fn Field.takes_text(f: Field) -> bool {
+    f is .Name | .Extension | .BaseName | .Tag | .Comments | .Path | .Folders | .Content
+}
+
+// ---- kinds ----
+
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    /// A file or package of one of the types.
+    Typed
+    File
+    Folder
+    Package
+    /// A folder or a package.
+    Directory
+    Alias
+    Symlink
+    AnyLink
+}
+
+pub struct KindOf {
+    pub title: str
+    pub shape: Shape = .Typed
+    pub types: Vec<str> = []
+}
+
+pub fn kinds() -> Vec<KindOf> {
+    [
+        KindOf { title: "Image", types: ["public.image"] }
+        KindOf { title: "Video", types: ["public.movie", "public.video"] }
+        KindOf { title: "Audio", types: ["public.audio"] }
+        KindOf { title: "Text", types: ["public.text", "com.adobe.pdf", "public.composite-content"] }
+        KindOf { title: "Plain text", types: ["public.plain-text"] }
+        KindOf { title: "Word or Pages document", types: [
+            "com.microsoft.word.doc", "org.openxmlformats.wordprocessingml.document", "com.apple.iwork.pages.sffpages"
+            "com.apple.iwork.pages.pages", "org.oasis-open.opendocument.text"
+        ] }
+        KindOf { title: "Spreadsheet", types: ["public.spreadsheet", "com.microsoft.excel.xls", "org.oasis-open.opendocument.spreadsheet"] }
+        KindOf { title: "Presentation", types: ["public.presentation"] }
+        KindOf { title: "PDF", types: ["com.adobe.pdf"] }
+        KindOf { title: "eBook", types: ["org.idpf.epub-container", "com.apple.ibooksauthor.book", "public.ebook"] }
+        KindOf { title: "Application", types: ["com.apple.application"] }
+        KindOf { title: "Font", types: ["public.font"] }
+        KindOf { title: "Archive", types: ["public.archive"] }
+        KindOf { title: "Disk image", types: ["public.disk-image"] }
+        KindOf { title: "File", shape: .File }
+        KindOf { title: "Folder", shape: .Folder }
+        KindOf { title: "Package", shape: .Package }
+        KindOf { title: "Folder or package", shape: .Directory }
+        KindOf { title: "Finder alias", shape: .Alias }
+        KindOf { title: "Symbolic link", shape: .Symlink }
+        KindOf { title: "Alias or symbolic link", shape: .AnyLink }
+    ]
+}
+
+// ---- text tests ----
+
+/// One text rule, ready to run on text folded the same way.
+pub struct TextTest {
+    pub op: Op
+    pub parts: Vec<Vec<u8>> = []
+    pub regex: Option<regex.Matcher> = .None
+}
+
+/// Whether the rule is about absence: it holds only if none of an item's texts trips it.
+pub fn TextTest.is_negative(t: TextTest) -> bool { t.op is .Lacks | .NotRegex }
+
+/// The part of the test that finds something; `is_negative` says how to read the answer. `text` is
+/// folded, and `cased` is folded with its case kept, which is what a RegEx sees.
+pub fn TextTest.hits(t: TextTest, text: [u8], cased: [u8]) -> bool {
+    match t.op {
+        .Regex | .NotRegex => if t.regex is .Some(m) { m.is_match_bytes_at(cased, 0) } else { false }
+        .Contains => std.slice.all(t.parts, { p => has(text, p) })
+        .Words => std.slice.all(t.parts, { p => has_word(text, p) })
+        .Phrase | .Lacks | .AnyContains => std.slice.any(t.parts, { p => has(text, p) })
+        .Begins | .AnyBegins => std.slice.any(t.parts, { p => starts(text, p) })
+        .Ends | .AnyEnds => std.slice.any(t.parts, { p => text.len() >= p.len() && std.slice.eq(text[text.len() - p.len()..text.len()], p) })
+        .Is | .AnyIs => std.slice.any(t.parts, { p => std.slice.eq(text, p) })
+        .Pattern => std.slice.any(t.parts, { p => glob(text, p) })
+        _ => false
+    }
+}
+
+/// `hits` for the only text there is.
+pub fn TextTest.holds(t: TextTest, text: [u8], cased: [u8]) -> bool { t.hits(text, cased) != t.is_negative() }
+
+priv fn starts(text: [u8], p: [u8]) -> bool { text.len() >= p.len() && std.slice.eq(text[0..p.len()], p) }
+
+priv fn has(text: [u8], p: [u8]) -> bool {
+    p.is_empty() || std.bytes.find(text, 0, text.len(), p) < text.len()
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    // Any part of a letter beyond ASCII counts as a letter.
+    c >= 128 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn has_word(text: [u8], p: [u8]) -> bool {
+    let from: u64 = 0
+    while from < text.len() && !p.is_empty() {
+        let at = std.bytes.find(text, from, text.len(), p)
+        if at == text.len() { return false }
+        let end = at + p.len()
+        if (at == 0 || !is_word_byte(text[at - 1])) && (end == text.len() || !is_word_byte(text[end])) { return true }
+        from = at + 1
+    }
+    false
+}
+
+/// Whether all of `text` fits `p`, where `*` stands for any run of characters.
+priv fn glob(text: [u8], p: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<u64> = .None
+    let retry: u64 = 0
+    while i < text.len() {
+        if j < p.len() && p[j] == '*' {
+            star = .Some(j)
+            retry = i
+            j += 1
+        } else if j < p.len() && p[j] == text[i] {
+            i += 1
+            j += 1
+        } else if star is .Some(s) {
+            retry += 1
+            i = retry
+            j = s + 1
+        } else {
+            return false
+        }
+    }
+    while j < p.len() && p[j] == '*' { j += 1 }
+    j == p.len()
+}
+
+// ---- the compiled search ----
+
+/// Which part of a name a test looks at.
+@derive(Copy, Eq, Show)
+pub enum Part { Whole, Base, Extension }
+
+pub struct NameTest { pub part: Part, pub text: TextTest }
+pub struct PathTest { pub folders: bool, pub text: TextTest }
+
+/// `from <= time < to`, in seconds since 1970.
+@derive(Copy, Eq, Show)
+pub struct TimeTest { pub field: Field, pub from: i64, pub to: i64 }
+
+/// `low <= size <= high`
+@derive(Copy, Eq, Show)
+pub struct SizeTest { pub low: u64, pub high: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct KindTest { pub kind: u64, pub want: bool }
+
+pub struct ContentTest {
+    /// Folded, with accents kept.
+    pub phrase: Vec<u8>
+    pub regex: Option<regex.Matcher>
+    pub want: bool
+}
+
+pub struct ScriptTest { pub path: str, pub want: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Reach { All, Hide, Only }
+
+pub struct Query {
+    pub names: Vec<NameTest> = []
+    pub paths: Vec<PathTest> = []
+    pub times: Vec<TimeTest> = []
+    pub sizes: Vec<SizeTest> = []
+    pub kinds: Vec<KindTest> = []
+    pub tags: Vec<TextTest> = []
+    pub comments: Vec<TextTest> = []
+    pub contents: Vec<ContentTest> = []
+    pub scripts: Vec<ScriptTest> = []
+    pub keep_case: bool = false
+    pub keep_accents: bool = false
+    pub invisibles: Reach = .All
+    pub packages: Reach = .All
+    pub trash: Reach = .All
+    /// Folder levels to search; 0 for all.
+    pub depth: u32 = 0u32
+    /// Results to stop at; 0 for no limit.
+    pub amount: u64 = 0
+    pub folder_sizes: bool = false
+}
+
+/// Whether anything narrows the search down.
+pub fn Query.has_condition(q: Query) -> bool {
+    !(q.names.is_empty() && q.paths.is_empty() && q.times.is_empty() && q.sizes.is_empty() && q.kinds.is_empty()
+        && q.tags.is_empty() && q.comments.is_empty() && q.contents.is_empty() && q.scripts.is_empty())
+        || q.invisibles == .Only || q.packages == .Only || q.trash == .Only || q.depth > 0u32
+}
+
+/// Whether a rule with nothing filled in is skipped, as an empty search field is.
+pub fn Rule.is_blank(r: Rule) -> bool {
+    match r.input() { .Text => r.value.trim() == "", .File => r.value == "", _ => false }
+}
+
+/// What the rules need to know about this Mac.
+@derive(Copy)
+pub struct Here {
+    pub now: i64
+    pub clock: Moment
+}
+
+/// Turns rules into tests. `.Err` has a message for each rule, empty where it is fine.
+pub fn compile(
+    rules: Vec<Rule>, here: Here, fold: (str, bool, bool) -> Vec<u8>, local: (Moment) -> i64,
+) -> Result<Query, Vec<str>> {
+    let q = Query {}
+    let bad = ["" for _r in rules]
+    let failed = false
+    // The options first: they change how the other rules read.
+    for r in rules {
+        match r.field {
+            .CaseNames => q.keep_case = r.op == .Yes
+            .AccentNames => q.keep_accents = r.op == .Yes
+            .Invisibles => q.invisibles = show_of(r.op)
+            .Packages => q.packages = show_of(r.op)
+            .Trash => q.trash = show_of(r.op)
+            .FolderSizes => q.folder_sizes = r.op == .Yes
+            _ => {}
+        }
+    }
+    for i in 0..rules.len() {
+        if rules[i].is_blank() { continue }
+        try { add_rule(mut q, rules[i], here, fold, local)? } catch {
+            Invalid { why } => { bad[i] = why; failed = true }
+        }
+    }
+    if failed { .Err(bad) } else { .Ok(q) }
+}
+
+priv struct Invalid { why: str }
+
+priv fn show_of(op: Op) -> Reach { match op { .Exclude => .Hide, .Only => .Only, _ => .All } }
+
+priv fn add_rule(
+    mut q: Query, r: Rule, here: Here, fold: (str, bool, bool) -> Vec<u8>, local: (Moment) -> i64,
+) fails { Invalid } {
+    match r.field {
+        .Name | .Extension | .BaseName => {
+            let part: Part = match r.field {
+                .Extension => .Extension
+                .BaseName => .Base
+                // The end of a name, for a set of endings, is before its extension.
+                _ => if r.op == .AnyEnds { .Base } else { .Whole }
+            }
+            q.names.push(NameTest { part, text: text_test(r, q.keep_case, q.keep_accents, fold)? })
+        }
+        .Path => q.paths.push(PathTest { folders: false, text: text_test(r, q.keep_case, q.keep_accents, fold)? })
+        .Folders => q.paths.push(PathTest { folders: true, text: text_test(r, q.keep_case, q.keep_accents, fold)? })
+        .Tag => q.tags.push(text_test(r, false, false, fold)?)
+        .Comments => q.comments.push(text_test(r, false, false, fold)?)
+        .Modified | .Created | .Opened => q.times.push(time_test(r, here, local)?)
+        .Size => q.sizes.push(size_test(r)?)
+        .Kind => q.kinds.push(KindTest { kind: r.kind, want: r.op == .Yes })
+        .Content => {
+            let rx: Option<regex.Matcher> = if r.op is .Regex | .NotRegex { .Some(regex_of("(?im)", r.value)?) } else { .None }
+            q.contents.push(ContentTest { phrase: fold(r.value, false, true), regex: move rx, want: r.op is .Phrase | .Regex })
+        }
+        .Script => q.scripts.push(ScriptTest { path: r.value.clone(), want: r.op == .Yes })
+        .Depth => q.depth = std.num.min(whole_number(r.value)?, 100_000).to_u32()
+        .Amount => q.amount = whole_number(r.value)?
+        _ => {}
+    }
+}
+
+priv fn regex_of(flags: str, pattern: str) -> regex.Matcher fails { Invalid } {
+    // Checked alone first, so that a stray `)` can't pair up with the flags.
+    let options = regex.CompileOptions { budget: .Runtime }
+    try {
+        let _ = regex.Matcher.compile(pattern, options)?
+        regex.Matcher.compile("$flags$pattern", options)?
+    } catch { regex.Refused { why, .. } => fail Invalid { why: "Invalid RegEx: $why" } }
+}
+
+priv fn text_test(r: Rule, keep_case: bool, keep_accents: bool, fold: (str, bool, bool) -> Vec<u8>) -> TextTest fails { Invalid } {
+    if r.op is .Regex | .NotRegex {
+        let pattern = std.text.from_utf8_lossy(fold(r.value, true, keep_accents))
+        return TextTest { op: r.op, regex: .Some(regex_of(if keep_case { "" } else { "(?i)" }, pattern)?) }
+    }
+    let words: Vec<str> = if r.op is .Contains | .Words | .AnyContains | .AnyBegins | .AnyEnds | .AnyIs {
+        std.text.split_whitespace(r.value)
+    } else {
+        [r.value.clone()]
+    }
+    let parts: Vec<Vec<u8>> = []
+    for w in words {
+        // An extension may be typed with its dot.
+        let bare = if r.field == .Extension && w.len() > 1 && w.starts_with(".") { w[1..].clone() } else { w.clone() }
+        parts.push(fold(bare, keep_case, keep_accents))
+    }
+    TextTest { op: r.op, parts: move parts }
+}
+
+priv fn whole_number(s: str) -> u64 fails { Invalid } {
+    let n = std.num.parse_u64(s.trim()) ?? 0
+    if n == 0 { fail Invalid { why: "Enter a whole number from 1 up." } }
+    n
+}
+
+priv const KILO: u64 = 1000
+
+/// Bytes in `10 MB`, `1.5g`, `300`, `4 KiB`. K, M, G and T count in thousands, as Finder does.
+pub fn parse_size(s: str) -> Option<u64> {
+    let t = std.text.ascii_lower_str(s.trim())
+    let cut: u64 = 0
+    while cut < t.len() && ((t.byte(cut) >= '0' && t.byte(cut) <= '9') || t.byte(cut) == '.' || t.byte(cut) == ',') { cut += 1 }
+    let n = std.num.parse_f64(t[0..cut].clone().replace(",", ".")) catch { std.Malformed { .. } => return .None }
+    let unit: u64 = match t[cut..].trim() {
+        "" | "b" | "byte" | "bytes" => 1
+        "k" | "kb" => KILO
+        "m" | "mb" => KILO * KILO
+        "g" | "gb" => KILO * KILO * KILO
+        "t" | "tb" => KILO * KILO * KILO * KILO
+        "kib" => 1024
+        "mib" => 1024 * 1024
+        "gib" => 1024 * 1024 * 1024
+        "tib" => 1024 * 1024 * 1024 * 1024
+        _ => return .None
+    }
+    let total = n * unit.to_f64()
+    if total >= 9.0e18 { return .None }
+    .Some((total + 0.5).to_u64())
+}
+
+priv fn size_test(r: Rule) -> SizeTest fails { Invalid } {
+    let .Some(n) = parse_size(r.value) else { fail Invalid { why: "Enter a size such as 300, 10 KB or 1.5 GB." } }
+    match r.op {
+        .Less => {
+            if n == 0 { fail Invalid { why: "Nothing is smaller than 0 bytes." } }
+            SizeTest { low: 0, high: n - 1 }
+        }
+        .More => SizeTest { low: n + 1, high: std.u64.MAX }
+        _ => SizeTest { low: n, high: n }
+    }
+}
+
+/// `2026-12-28` or `2026-12-28 14:30`, and whether it has a time.
+pub fn parse_date(s: str) -> Option<(Moment, bool)> {
+    let halves = std.text.split_whitespace(s.replace("T", " "))
+    if halves.is_empty() || halves.len() > 2 { return .None }
+    let ymd = numbers(halves[0], "-") ?? []
+    if ymd.len() != 3 || ymd[0] < 1000 || ymd[0] > 9999 || ymd[1] < 1 || ymd[1] > 12 || ymd[2] < 1 || ymd[2] > 31 { return .None }
+    let _ = std.time.date(ymd[0].to_i32(), std.time.Month(ymd[1].to_u8()), std.time.Day(ymd[2].to_u8())) catch {
+        std.Malformed { .. } => return .None
+    }
+    let m = Moment { year: ymd[0], month: ymd[1], day: ymd[2] }
+    if halves.len() == 1 { return .Some((m, false)) }
+    let hm = numbers(halves[1], ":") ?? []
+    if hm.len() != 2 || hm[0] > 23 || hm[1] > 59 { return .None }
+    .Some((Moment { hour: hm[0], minute: hm[1], ..m }, true))
+}
+
+priv fn numbers(s: str, sep: str) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    for p in s.split(sep) {
+        let number: Option<u32> = try std.num.parse_u32(p)
+        let .Some(n) = number else { return .None }
+        out.push(n.to_i64())
+    }
+    .Some(out)
+}
+
+priv const ALWAYS: i64 = 9_000_000_000_000_000_000
+priv const NEVER: i64 = -9_000_000_000_000_000_000
+
+priv fn time_test(r: Rule, here: Here, local: (Moment) -> i64) -> TimeTest fails { Invalid } {
+    let field = r.field
+    let today = Moment { hour: 0, minute: 0, second: 0, ..here.clock }
+    match r.op {
+        .Today => return TimeTest { field, from: local(today), to: local(Moment { day: today.day + 1, ..today }) }
+        .Yesterday => return TimeTest { field, from: local(Moment { day: today.day - 1, ..today }), to: local(today) }
+        .Within => {
+            let .Some(from) = parse_span(r.value, here, local) else {
+                fail Invalid { why: "Enter a span such as 3 hours, 7 days, 2 weeks, 6 months or 1 year." }
+            }
+            // A little ahead, for files written while the search runs.
+            return TimeTest { field, from, to: here.now + 3600 }
+        }
+        _ => {}
+    }
+    let .Some((m, timed)) = parse_date(r.value) else { fail Invalid { why: "Enter a date such as 2026-12-28 or 2026-12-28 14:30." } }
+    let from = local(m)
+    let to = if timed { from + 60 } else { local(Moment { day: m.day + 1, ..m }) }
+    match r.op {
+        .Since => TimeTest { field, from, to: ALWAYS }
+        .Until => TimeTest { field, from: NEVER, to }
+        .After => TimeTest { field, from: to, to: ALWAYS }
+        .Before => TimeTest { field, from: NEVER, to: from }
+        _ => TimeTest { field, from, to }
+    }
+}
+
+/// When a span such as `7 days` that ends now began. A bare number counts days.
+priv fn parse_span(s: str, here: Here, local: (Moment) -> i64) -> Option<i64> {
+    let t = std.text.ascii_lower_str(s.trim())
+    let cut: u64 = 0
+    while cut < t.len() && t.byte(cut) >= '0' && t.byte(cut) <= '9' { cut += 1 }
+    let number: Option<u32> = try std.num.parse_u32(t[0..cut])
+    let .Some(count) = number else { return .None }
+    let n = count.to_i64()
+    if n == 0 || n > 100_000 { return .None }
+    let c = here.clock
+    .Some(match t[cut..].trim() {
+        "minute" | "minutes" | "min" => here.now - n * 60
+        "hour" | "hours" | "h" => here.now - n * 3600
+        "" | "day" | "days" | "d" => local(Moment { day: c.day - n, ..c })
+        "week" | "weeks" | "w" => local(Moment { day: c.day - n * 7, ..c })
+        "month" | "months" => local(Moment { month: c.month - n, ..c })
+        "year" | "years" | "y" => local(Moment { year: c.year - n, ..c })
+        _ => return .None
+    })
+}
+
+/// A message for each rule, or an empty list when the search can start.
+pub fn problems(rules: Vec<Rule>) -> Vec<str> {
+    let here = Here { now: 0, clock: Moment { year: 2026, month: 1, day: 1 } }
+    match compile(rules, here, { s, _c, _a => std.bytes.of_str(s) }, { _m => 0 }) { .Ok(_) => [], .Err(bad) => bad }
+}

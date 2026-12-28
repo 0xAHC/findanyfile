@@ -1,0 +1,271 @@
+namespace findanyfile
+
+// ---- helpers ----
+
+priv fn rule(field: Field, op: Op, value: str) -> Rule { Rule { id: 1, field, op, value: value.clone() } }
+
+/// 2026-12-28 12:00 in a zone one hour ahead of UTC.
+priv fn noon() -> Here { Here { now: 1_798_455_600, clock: Moment { year: 2026, month: 12, day: 28, hour: 12 } } }
+
+/// `mktime` for that zone, over a plain calendar.
+priv fn at(m: Moment) -> i64 {
+    let year = m.year
+    let month = m.month
+    while month < 1 { month += 12; year -= 1 }
+    while month > 12 { month -= 12; year += 1 }
+    let first = std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(1u8)) catch { std.Malformed { .. } => return 0 }
+    (std.time.days_from_civil(first) + m.day - 1) * 86_400 + (m.hour - 1) * 3600 + m.minute * 60 + m.second
+}
+
+priv fn query(rules: Vec<Rule>) -> Query needs { Darwin } {
+    match compile(rules, noon(), { s, c, a => folded(s, c, a) }, { m => at(m) }) {
+        .Ok(q) => q
+        .Err(bad) => { dbg(bad); assert false; Query {} }
+    }
+}
+
+priv fn names(rules: Vec<Rule>, name: str) -> bool needs { Darwin } {
+    let kit = Kit.new()
+    kit.name_fits(query(rules), std.bytes.of_str(name))
+}
+
+priv fn name(op: Op, value: str, tried: str) -> bool needs { Darwin } { names([rule(.Name, op, value)], tried) }
+
+// ---- text ----
+
+test "every text operator" {
+    provide { Darwin } {
+        let cases: Vec<(Op, str, str, bool)> = [
+            (.Contains, "my voice", "invoice for my car.doc", true), (.Contains, "my voice", "myvoice.mp3", true)
+            (.Contains, "my voice", "voice.mp3", false), (.Contains, "REPORT", "Report.txt", true)
+            (.Phrase, "my voice", "hear my voices.mp3", true), (.Phrase, "my voice", "invoice for my car.doc", false)
+            (.Begins, "rep", "Report.txt", true), (.Begins, "port", "Report.txt", false)
+            (.Ends, ".txt", "Report.TXT", true), (.Ends, "report", "Report.txt", false), (.Ends, "a much longer end", "end", false)
+            (.Is, "hosts", "Hosts", true), (.Is, "hosts", "hosts.txt", false), (.Is, "hosts", "ghosts", false)
+            (.Lacks, "foo", "bar", true), (.Lacks, "foo", "a Food", false), (.Lacks, "foo bar", "foo or bar", true)
+            (.Words, "my voice", "this is my voice", true), (.Words, "my voice", "voice, oh my!", true)
+            (.Words, "my voice", "my voices", false), (.Words, "port", "report-port.txt", true), (.Words, "caf", "café", false)
+            (.Pattern, "foo*bar*.txt", "foobar.txt", true), (.Pattern, "foo*bar*.txt", "foo is not barred.txt", true)
+            (.Pattern, "foo*bar*.txt", "This is foo bar.txt", false), (.Pattern, "*", "anything", true)
+            (.Pattern, "*a*b", "aabab", true), (.Pattern, "a?b", "axb", false)
+            (.AnyContains, "cat dog", "hotdog.png", true), (.AnyContains, "cat dog", "bird.png", false)
+            (.AnyBegins, "img dsc", "DSC_001.jpg", true), (.AnyBegins, "img dsc", "a dsc.jpg", false)
+            (.AnyEnds, "old copy", "notes copy.txt", true), (.AnyEnds, "txt md", "notes.txt", false)
+            (.AnyIs, "a.txt b.txt", "B.txt", true), (.AnyIs, "a.txt b.txt", "ab.txt", false)
+            (.Regex, "^img_\\d{4}\\.", "IMG_0042.HEIC", true), (.Regex, "^img_\\d{4}\\.", "my IMG_0042.HEIC", false)
+            (.NotRegex, "\\d", "no digits", true), (.NotRegex, "\\d", "1 digit", false)
+        ]
+        for (op, value, tried, want) in cases {
+            if name(op, value, tried) != want { dbg((op_title(.Name, op), value.clone(), tried.clone())); assert false }
+        }
+    }
+}
+
+test "accents: either spelling matches, and they only count when asked to" {
+    provide { Darwin } {
+        // Composed and decomposed.
+        let nfc = "p\u{e4}ckage.json"
+        let nfd = "pa\u{308}ckage.json"
+        for typed in [nfc.clone(), nfd.clone(), "package.json"] {
+            for named in [nfc.clone(), nfd.clone(), "package.json", "PA\u{308}CKAGE.JSON"] { assert name(.Is, typed, named) }
+        }
+        let strict = rule(.AccentNames, .Yes, "")
+        for typed in [nfc.clone(), nfd.clone()] {
+            for named in [nfc.clone(), nfd.clone()] { assert names([rule(.Name, .Phrase, typed), strict.clone()], named) }
+            assert !names([rule(.Name, .Phrase, typed), strict.clone()], "package.json")
+        }
+        assert names([rule(.Name, .Regex, "^p\u{e4}ck"), strict.clone()], nfd)
+        assert name(.Regex, "^p\u{e4}ck", "Package")
+    }
+}
+
+test "case counts only when asked to" {
+    provide { Darwin } {
+        let strict = rule(.CaseNames, .Yes, "")
+        for op in [Op.Contains, .Phrase, .Begins, .Is, .Words, .Pattern, .AnyIs, .Regex] {
+            assert name(op, "Read", "read")
+            assert !names([strict.clone(), rule(.Name, op, "Read")], "read")
+            assert names([strict.clone(), rule(.Name, op, "Read")], "Read")
+        }
+        assert name(.Is, "\u{c9}T\u{c9}", "\u{e9}t\u{e9}")
+    }
+}
+
+test "extension and base name" {
+    provide { Darwin } {
+        assert names([rule(.Extension, .Is, "gz")], "a.tar.gz") && names([rule(.Extension, .Is, ".GZ")], "a.tar.gz")
+        assert names([rule(.Extension, .AnyIs, ".jpg png")], "x.PNG") && !names([rule(.Extension, .Is, "bashrc")], ".bashrc")
+        assert !names([rule(.Extension, .Is, "txt")], "txt") && names([rule(.Extension, .Lacks, "txt")], "plain")
+        assert names([rule(.BaseName, .Is, "a.tar")], "a.tar.gz") && names([rule(.BaseName, .Is, ".bashrc")], ".bashrc")
+        assert names([rule(.BaseName, .Ends, "report")], "Report.txt") && !names([rule(.BaseName, .Phrase, "txt")], "Report.txt")
+        assert names([rule(.BaseName, .Is, "odd.")], "odd.")
+    }
+}
+
+test "rules of the same field all have to hold" {
+    provide { Darwin } {
+        let rules: Vec<Rule> = [rule(.Name, .Contains, "report"), rule(.Name, .Lacks, "draft"), rule(.Name, .Lacks, "old"), rule(.Extension, .AnyIs, "pdf txt")]
+        for (n, want) in [("Report.pdf", true), ("Report draft.pdf", false), ("old report.txt", false), ("report.doc", false), ("x.pdf", false)] {
+            assert names(rules, n) == want
+        }
+    }
+}
+
+// ---- dates ----
+
+priv fn span(op: Op, value: str) -> (i64, i64) needs { Darwin } {
+    let t = query([rule(.Modified, op, value)]).times[0]
+    (t.from, t.to)
+}
+
+test "dates cover whole local days, and minutes when one is given" {
+    provide { Darwin } {
+        let day = at(Moment { year: 2026, month: 2, day: 28 })
+        let next = day + 86_400
+        assert span(.On, "2026-02-28") == (day, next)
+        assert span(.Since, "2026-02-28").0 == day && span(.After, "2026-02-28").0 == next
+        assert span(.Until, "2026-02-28").1 == next && span(.Before, "2026-02-28").1 == day
+        assert span(.On, " 2026-02-28 14:30 ") == (day + 52_200, day + 52_260)
+        assert span(.After, "2026-02-28T14:30").0 == day + 52_260
+        let today = at(Moment { year: 2026, month: 12, day: 28 })
+        assert span(.Today, "") == (today, today + 86_400) && span(.Yesterday, "") == (today - 86_400, today)
+        let now = noon().now
+        assert at(noon().clock) == now
+        assert span(.Within, "3 hours").0 == now - 10_800 && span(.Within, "7 days").0 == now - 7 * 86_400
+        assert span(.Within, "7").0 == now - 7 * 86_400 && span(.Within, "2 Weeks").0 == now - 14 * 86_400
+        assert span(.Within, "12 months").0 == now - 365 * 86_400 && span(.Within, "1 year").0 == now - 365 * 86_400
+    }
+}
+
+test "the clock here turns dates into seconds and back" {
+    provide { Darwin } {
+        for m in [Moment { year: 2026, month: 7, day: 14, hour: 9, minute: 5, second: 3 }, Moment { year: 2026, month: 12, day: 28 }] {
+            assert local_moment(local_seconds(m)) == m
+        }
+        assert local_seconds(Moment { year: 2026, month: 12, day: 32 }) == local_seconds(Moment { year: 2027, month: 1, day: 1 })
+        assert local_seconds(Moment { year: 1960, month: 1, day: 2 }) < 0
+    }
+}
+
+// ---- sizes ----
+
+test "sizes" {
+    for (text, want) in [("0", 0u64), ("300", 300u64), ("10 MB", 10_000_000u64), ("1.5g", 1_500_000_000u64), ("1,5 GB", 1_500_000_000u64), ("4KiB", 4096u64), (" 2 t ", 2_000_000_000_000u64)] {
+        assert parse_size(text) == .Some(want)
+    }
+    for text in ["", "MB", "ten", "1 XB", "-1", "1..2", "99999999 TB"] { assert parse_size(text) is .None }
+    provide { Darwin } {
+        assert query([rule(.Size, .More, "1 KB")]).sizes[0] == SizeTest { low: 1001, high: std.u64.MAX }
+        assert query([rule(.Size, .Less, "1 KB")]).sizes[0] == SizeTest { low: 0, high: 999 }
+        assert query([rule(.Size, .Equal, "1 KB")]).sizes[0] == SizeTest { low: 1000, high: 1000 }
+    }
+}
+
+// ---- mistakes ----
+
+test "what makes no sense is named, rule by rule" {
+    let bad: Vec<Rule> = [
+        rule(.Name, .Regex, "a("), rule(.Name, .Regex, "a)"), rule(.Content, .Regex, "[z-"), rule(.Modified, .On, "2026-02-30"), rule(.Modified, .On, "28/12/2026")
+        rule(.Modified, .On, "2026-13-01"), rule(.Modified, .On, "2026-12-28 25:00"), rule(.Created, .Within, "soon"), rule(.Created, .Within, "0 days")
+        rule(.Size, .More, "big"), rule(.Size, .Less, "0"), rule(.Depth, .To, "0"), rule(.Depth, .To, "two"), rule(.Amount, .To, "-1")
+    ]
+    for r in bad {
+        let said = problems([rule(.Name, .Contains, "fine"), r.clone()])
+        if said.len() != 2 || said[0] != "" || said[1] == "" { dbg(r.value.clone()); assert false }
+    }
+    // Nothing typed yet is no mistake.
+    assert problems([rule(.Name, .Regex, " "), rule(.Size, .More, ""), rule(.Modified, .Today, "")]).is_empty()
+}
+
+test "options" {
+    provide { Darwin } {
+        let q = query([
+            rule(.Depth, .To, "3"), rule(.Amount, .To, "50"), rule(.Invisibles, .Exclude, ""), rule(.Packages, .Only, "")
+            rule(.Trash, .Include, ""), rule(.FolderSizes, .Yes, "")
+        ])
+        assert q.depth == 3u32 && q.amount == 50 && q.invisibles == .Hide && q.packages == .Only && q.trash == .All && q.folder_sizes
+    }
+}
+
+test "a new field keeps the text and operator that still fit" {
+    let r = rule(.Name, .Begins, "abc")
+    assert r.with_field(.Path) == rule(.Path, .Begins, "abc")
+    assert r.with_field(.Content) == rule(.Content, .Phrase, "abc")
+    assert r.with_field(.Size) == rule(.Size, .More, "")
+    assert rule(.Modified, .Before, "2026-01-01").with_field(.Created) == rule(.Created, .Before, "2026-01-01")
+    assert r.with_field(.Invisibles) == rule(.Invisibles, .Exclude, "")
+}
+
+test "every field has operators and a title, and appears once in the menu" {
+    let seen: Vec<Field> = []
+    for g in field_groups() { for f in g {
+        assert !seen.contains(f) && !f.ops().is_empty() && f.title() != ""
+        seen.push(f)
+        for op in f.ops() { assert op_title(f, op) != "" }
+    } }
+    assert seen.len() == 22
+}
+
+// ---- formats ----
+
+test "property lists: strings, arrays, both encodings, and damage" {
+    // plutil's output for ["Red\n6", "été"]
+    let raw: Vec<u8> = []
+    for c in b"bplist00" { raw.push(c) }
+    let body: Vec<u8> = [
+        0xA2u8, 1u8, 2u8, 0x55u8, 'R', 'e', 'd', '\n', '6', 0x63u8, 0u8, 0xE9u8, 0u8, 't', 0u8, 0xE9u8, 8u8, 11u8, 17u8
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 24u8
+    ]
+    for c in body { raw.push(c) }
+    assert parse_strings(raw) == ["Red\n6", "\u{e9}t\u{e9}"]
+    for cut in 0..raw.len() { let _ = parse_strings(raw[0..cut]) }
+    for i in 8..raw.len() {
+        for v in [0u8, 0x5Fu8, 0x7Fu8, 0xFFu8] {
+            let bad = raw.clone()
+            bad[i] = v
+            let _ = parse_strings(bad)
+        }
+    }
+}
+
+test "UTF-16 decodes in both orders" {
+    assert from_utf16([0x41u8, 0u8, 0x3Du8, 0xD8u8, 0u8, 0xDEu8], false) == "A\u{1F600}"
+    assert from_utf16([0u8, 0x41u8, 0xD8u8, 0x3Du8, 0xDEu8, 0u8], true) == "A\u{1F600}"
+    assert from_utf16([0u8, 0xDCu8, 0x41u8, 0u8, 9u8], false) == "\u{FFFD}A"
+}
+
+test "XML gives up its text" {
+    let x = text_of_xml(b"<w:p><w:r><w:t>Hel</w:t></w:r><w:r><w:t>lo &amp; bye</w:t></w:r></w:p><w:p>two &x</w:p>")
+    assert std.text.from_utf8_lossy(x) == "Hello & bye\ntwo &x\n"
+}
+
+test "folder names decode, without dots or damaged records" {
+    let raw: Vec<u8> = []
+    for (n, kind) in [(".", DT_DIR), ("..", DT_DIR), ("a", DT_REG), ("folder", DT_DIR)] {
+        let size = (21 + n.len() + 1 + 7) / 8 * 8
+        for v in [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, size.to_u8(), 0u8, n.len().to_u8(), 0u8, kind] { raw.push(v) }
+        for c in std.bytes.of_str(n) { raw.push(c) }
+        for _i in 21 + n.len()..size { raw.push(0u8) }
+    }
+    let out: Vec<Entry> = []
+    parse_names(raw, mut out)
+    assert [std.text.from_utf8_lossy(raw[e.name_at..e.name_end]) for e in out] == ["a", "folder"]
+    assert out[1].kind == DT_DIR
+    for cut in 0..raw.len() { out.clear(); parse_names(raw[0..cut], mut out) }
+}
+
+test "borders: joined folders get the path everyone knows" {
+    let b = Borders.from(["/", "/Volumes/X"], "/Users\tUsers\n/usr/local\tusr/local\nbroken\n")
+    assert b.joined.lookup("/System/Volumes/Data/usr/local") == .Some("/usr/local") && b.joined.len() == 2
+    assert b.is_joined("/Users/me", "x") && b.is_joined("", "Users") && b.is_joined("/usr/local", "bin")
+    assert !b.is_joined("", ".fseventsd") && !b.is_joined("/usr", "lib") && !b.is_joined("/Usersx", "y")
+}
+
+test "volumes that share the startup disk share a team" {
+    let teams = plan_teams([
+        Volume { path: "/", name: "", kind: "apfs", plan: .Search }, Volume { path: "/Volumes/T", name: "", kind: "apfs", plan: .TimeMachine }
+        Volume { path: "/Volumes/U", name: "", kind: "exfat", plan: .Search }, Volume { path: DATA, name: "", kind: "apfs", plan: .Search }
+    ], 12)
+    assert teams == [Team { volumes: [2], workers: 6 }, Team { volumes: [0, 3], workers: 12 }]
+}

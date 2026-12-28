@@ -1,0 +1,102 @@
+/// `findanyfile.check.main`: the engine without a window, to compare with other search tools.
+/// `check [--in VOLUME] [--paths] RULE...` where a rule is `FIELD OP [VALUE]` in one argument, with
+/// the names used in `rules.blood`: `check "Name Contains report" "Size More 10 MB"`. A Kind rule's
+/// value is the kind's title. It prints how each volume went, or the paths with `--paths`.
+namespace findanyfile.check
+
+priv fn named(shown: str, word: str) -> bool { shown == word || shown.ends_with(".$word") }
+
+priv fn parse_rule(id: u64, text: str) -> Option<findanyfile.Rule> {
+    let words = std.text.splitn(text, " ", 3)
+    if words.len() < 2 { return .None }
+    for g in findanyfile.field_groups() {
+        for f in g {
+            if !named("$f", words[0]) { continue }
+            for op in f.ops() {
+                if !named("$op", words[1]) { continue }
+                let r = findanyfile.Rule { id, field: f, op, value: if words.len() > 2 { words[2].clone() } else { "" } }
+                if f == .Kind {
+                    let .Some(k) = std.slice.find_index(findanyfile.kinds(), { k => k.title == r.value }) else { return .None }
+                    r.kind = k
+                }
+                return .Some(r)
+            }
+        }
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, findanyfile.Darwin, findanyfile.Mac, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        findanyfile.never_download()
+        findanyfile.read_once()
+        let args = std.os.args()
+        let show = args.contains("--paths")
+        let only = ""
+        let rules: Vec<findanyfile.Rule> = []
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--in" && i + 1 < args.len() { only = args[i + 1].clone(); i += 2; continue }
+            if args[i] != "--paths" {
+                let .Some(r) = parse_rule(i, args[i]) else { std.sys.Stdio.eprintln("not a rule: ${args[i]}"); return 2 }
+                rules.push(r)
+            }
+            i += 1
+        }
+        let bad = findanyfile.problems(rules)
+        for why in bad { if why != "" { std.sys.Stdio.eprintln(why) } }
+        if rules.is_empty() || !bad.is_empty() { std.sys.Stdio.eprintln("usage: check [--in VOLUME] [--paths] RULE..."); return 2 }
+        let volumes = findanyfile.list_volumes() catch {
+            std.os.Errno { code } => { std.sys.Stdio.eprintln(findanyfile.errno_text(code)); return 1 }
+        }
+        for i in 0..volumes.len() {
+            if only != "" && volumes[i].path != only { volumes[i].plan = .Network }
+        }
+        let teams = findanyfile.plan_teams(volumes, std.os.cpu_count())
+        let waiting: u64 = 0
+        for t in teams { waiting += t.volumes.len() }
+        let desk = findanyfile.Desk.new()
+        desk.current.store(1, .Release)
+        let events: std.sync.Channel<findanyfile.Event> = std.sync.Channel.new(0)
+        let start = std.perf.now_ns()
+        let first: u64 = 0
+        let count: u64 = 0
+        let lines: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        scope {
+            let crews: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for t in 0..teams.len() { crews.push(fork { findanyfile.search_team(desk, events, 1, rules, volumes, teams[t]) }) }
+            while waiting > 0 {
+                let e = events.recv() catch { std.sync.ChannelClosed {} => break }
+                match move e {
+                    .Found { groups, .. } => {
+                        if first == 0 { first = std.perf.now_ns() - start }
+                        for g in groups {
+                            for i in g.items {
+                                let path = "${g.folder}/${i.name}"
+                                if seen.insert(path.clone()) { count += 1; if show { lines.push(path) } }
+                            }
+                        }
+                    }
+                    .Ended { index, end, .. } => {
+                        waiting -= 1
+                        if !show { lines.push("${volumes[index].path}: $end after ${ms(start)} ms") }
+                    }
+                    .ScriptFailed { count: n, why, .. } => std.sys.Stdio.eprintln("script failed on $n: $why")
+                    _ => {}
+                }
+            }
+            for c in move crews { std.tasks.Task.join_ok(move c) }
+        }
+        std.sync.Channel.release(move events)
+        if !show { lines.push("$count matches, first after ${first / 1_000_000} ms, all after ${ms(start)} ms") }
+        let out = std.bytes.Bytes.new()
+        for l in lines { out.push_str(l); out.push_byte('\n') }
+        std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}
+
+priv fn ms(start: u64) -> u64 { (std.perf.now_ns() - start) / 1_000_000 }

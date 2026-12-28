@@ -1,0 +1,280 @@
+/// The catalog scan: `searchfs(2)` reads a volume's own catalog from disk, which takes the same time
+/// whether or not anything is cached. It backs up a walk that finds a cold disk.
+namespace findanyfile
+
+/// `struct attrlist` (24 bytes).
+@derive(Copy)
+@repr(C)
+priv struct AttrList {
+    priv count: u16 = 5u16
+    priv reserved: u16 = 0u16
+    priv common: u32
+    priv vol: u32 = 0u32
+    priv dir: u32 = 0u32
+    priv file: u32 = 0u32
+    priv fork: u32 = 0u32
+}
+
+/// `struct fssearchblock` (104 bytes on arm64).
+@repr(C)
+priv struct SearchBlock {
+    priv return_attrs: std.ffi.MutPtr<u8>
+    priv buffer: std.ffi.MutPtr<u8>
+    priv buffer_size: u64
+    priv max_matches: u32
+    priv pad0: u32 = 0u32
+    priv limit_sec: i64
+    priv limit_usec: i32
+    priv pad1: u32 = 0u32
+    priv params1: std.ffi.MutPtr<u8>
+    priv params1_size: u64
+    priv params2: std.ffi.MutPtr<u8>
+    priv params2_size: u64
+    priv search_attrs: AttrList
+}
+
+priv const ATTR_NAME: u32 = 0x0000_0001u32
+priv const ATTR_FSID: u32 = 0x0000_0004u32
+priv const ATTR_OBJTYPE: u32 = 0x0000_0008u32
+priv const ATTR_FILEID: u32 = 0x0200_0000u32
+priv const ATTR_PARENTID: u32 = 0x0400_0000u32
+
+priv const OPT_START: u32 = 0x1u32
+/// `SRCHFS_MATCHPARTIALNAMES | SRCHFS_MATCHDIRS | SRCHFS_MATCHFILES`
+priv const OPT_MATCH: u32 = 0xEu32
+priv const SCRIPT_UTF8: u32 = 0x0800_0103u32
+/// `sizeof(struct searchstate)`
+priv const STATE_BYTES: u64 = 556
+/// How long one `searchfs` call may run, so results stream and Stop is quick.
+priv const CALL_USEC: i32 = 250_000
+priv const MAX_MATCHES: u32 = 20000u32
+
+pub const EBUSY: i32 = 16
+priv const EAGAIN: i32 = 35
+priv const ENOBUFS: i32 = 55
+
+/// One result record: the matched name, and the ids that lead to its folder.
+@derive(Eq, Show)
+pub struct Found {
+    pub name: str
+    /// The 8 raw bytes of `fsid_t`.
+    pub fsid: u64
+    /// A `DT_*` type.
+    pub kind: u8
+    pub id: u64
+    pub parent: u64
+}
+
+priv const REC_FIXED: u64 = 40
+
+/// Decodes up to `count` records into `out`: length, name reference, fsid, type, file id, parent id,
+/// then the name. Stops at the first that does not fit, and returns false when that dropped any.
+pub fn parse_found(raw: [u8], count: u64, keep: ([u8]) -> bool, mut out: Vec<Found>) -> bool {
+    let at: u64 = 0
+    for _i in 0..count {
+        if at + REC_FIXED > raw.len { return false }
+        let size = std.bytes.load_u32_le(raw, at).to_u64()
+        if size < REC_FIXED || size > raw.len - at { return false }
+        // The name's offset counts from its own reference, 4 bytes into the record.
+        let off = std.bytes.load_u32_le(raw, at + 4).to_u64() + 4
+        let len = std.bytes.load_u32_le(raw, at + 8).to_u64()
+        if off < REC_FIXED || off > size || len > size - off { return false }
+        let name = raw[at + off..at + off + std.u64.saturating_sub(len, 1)]
+        if name.len() > 0 && keep(name) {
+            out.push(Found {
+                name: std.text.from_utf8_lossy(name)
+                fsid: std.bytes.load_u64_le(raw, at + 12)
+                kind: dirent_type(std.bytes.load_u32_le(raw, at + 20))
+                id: std.bytes.load_u64_le(raw, at + 24)
+                parent: std.bytes.load_u64_le(raw, at + 32)
+            })
+        }
+        at += size
+    }
+    true
+}
+
+/// `searchparams` for an empty name, which every name contains: total length, then
+/// `attrreference_t { 8, 1 }`, then the bytes.
+priv fn any_name() -> Vec<u8> {
+    let b: Vec<u8> = []
+    push_u32(mut b, 9u32)
+    push_u32(mut b, 8u32)
+    push_u32(mut b, 1u32)
+    b.push(0u8)
+    b
+}
+
+/// A resumable catalog scan of one volume.
+pub struct Scan {
+    priv path: Vec<u8>
+    priv lower: Vec<u8>
+    priv upper: Vec<u8>
+    priv returned: Vec<u8>
+    priv state: Vec<u8>
+    priv buffer: Vec<u8>
+    priv fresh: bool = true
+}
+
+/// How one step of a scan ended.
+@derive(Copy, Eq, Show)
+pub enum Step { More, Finished, Failed(i32) }
+
+/// A scan that returns every name. The kernel could match names itself, but not without regard to
+/// accents.
+pub fn Scan.open(volume: str) -> Scan {
+    let returned: Vec<u8> = []
+    push_u32(mut returned, 5u32)
+    push_u32(mut returned, ATTR_NAME | ATTR_FSID | ATTR_OBJTYPE | ATTR_FILEID | ATTR_PARENTID)
+    for _i in 0..4u64 { push_u32(mut returned, 0u32) }
+    Scan {
+        path: cstring(volume), lower: any_name(), upper: any_name(), returned
+        state: Vec.filled<u8>(STATE_BYTES, 0u8), buffer: Vec.filled<u8>(4 * 1024 * 1024, 0u8)
+    }
+}
+
+/// Starts the volume again from the beginning.
+pub fn Scan.restart(mut s: Scan) { s.fresh = true }
+
+/// Runs the scan for at most a quarter of a second, appending the entries whose name `keep` accepts.
+pub fn Scan.next(mut s: Scan, keep: ([u8]) -> bool, mut out: Vec<Found>) -> Step needs { Darwin } {
+    // A buffer, not a `mut u64`: those are only written back when the call succeeds, and `EAGAIN`
+    // is how a call that found matches usually ends.
+    let matches = Vec.filled<u8>(8, 0u8)
+    let code: i32 = {
+        let zero = std.ffi.CSize.from_u64(0)
+        let none = b"\0"
+        let block = SearchBlock {
+            return_attrs: Darwin.address(mut s.returned, none, zero)
+            buffer: Darwin.address(mut s.buffer, none, zero)
+            buffer_size: s.buffer.len()
+            max_matches: MAX_MATCHES
+            limit_sec: 0
+            limit_usec: CALL_USEC
+            params1: Darwin.address(mut s.lower, none, zero)
+            params1_size: s.lower.len()
+            params2: Darwin.address(mut s.upper, none, zero)
+            params2_size: s.upper.len()
+            search_attrs: AttrList { common: ATTR_NAME }
+        }
+        let options = if s.fresh { OPT_MATCH | OPT_START } else { OPT_MATCH }
+        try {
+            let _ = Darwin.searchfs(s.path, block, mut matches, SCRIPT_UTF8, options, mut s.state)?
+            0
+        } catch { std.os.Errno { code } => code }
+    }
+    if code == ENOBUFS {
+        // Not even one record fit. The state still points before it, so only the buffer changes.
+        if s.buffer.len() >= 16 * 1024 * 1024 { return .Failed(code) }
+        s.buffer = Vec.filled<u8>(s.buffer.len() * 2, 0u8)
+        return .More
+    }
+    if code != 0 && code != EAGAIN { return .Failed(code) }
+    s.fresh = false
+    let ok = parse_found(s.buffer, std.bytes.load_u64_le(matches, 0), keep, mut out)
+    if !ok { return .Failed(EBADRPC) }
+    if code == EAGAIN { .More } else { .Finished }
+}
+
+/// "RPC struct is bad": the closest errno to a record that does not parse.
+priv const EBADRPC: i32 = 72
+
+/// The current path of object `id` on file system `fsid`.
+priv fn path_of(fsid: u64, id: u64, mut buf: Vec<u8>) -> str needs { Darwin } fails { std.os.Errno } {
+    let raw: Vec<u8> = []
+    push_u32(mut raw, (fsid & 0xffff_ffffu64).to_u32())
+    push_u32(mut raw, (fsid >> 32).to_u32())
+    let size = std.ffi.CSize.from_u64(buf.len())
+    let _ = Darwin.fsgetpath(mut buf, size, raw, id)?
+    text_at(buf)
+}
+
+/// Turns records into paths, remembering the last folder since matches cluster.
+pub struct Resolver {
+    priv buf: Vec<u8>
+    priv fsid: u64 = 0
+    priv parent: u64 = 0
+    priv folder: str = ""
+}
+
+pub fn Resolver.new() -> Resolver { Resolver { buf: Vec.filled<u8>(4096, 0u8) } }
+
+/// Forgets the remembered folder, which may be renamed between two batches.
+pub fn Resolver.forget(mut r: Resolver) { r.parent = 0 }
+
+/// The folder of a match, without a trailing slash; `/` is the empty string. A hard-linked file has
+/// one id for all its names, so only the folder's id says where this one is.
+pub fn Resolver.folder(mut r: Resolver, f: Found, edge: Borders, on_data: bool) -> str needs { Darwin } fails { std.os.Errno } {
+    if f.parent != r.parent || f.fsid != r.fsid || r.parent == 0 {
+        r.parent = 0
+        let p = path_of(f.fsid, f.parent, mut r.buf)?
+        r.folder = if p == "/" { "" } else { move p }
+        r.parent = f.parent
+        r.fsid = f.fsid
+    }
+    if on_data && !edge.is_joined(r.folder, f.name) { "$DATA${r.folder}" } else { r.folder.clone() }
+}
+
+/// Whether `folder/name` on the Data volume is one of the folders joined into `/`, or inside one.
+/// What isn't has a path from the volume's root that leads nowhere without the volume's own.
+pub fn Borders.is_joined(b: Borders, folder: str, name: str) -> bool {
+    let path = "$folder/$name"
+    for at in 1..=path.len() {
+        if (at == path.len() || path.byte(at) == '/') && b.joined_paths.contains(path[0..at].clone()) { return true }
+    }
+    false
+}
+
+/// How often a volume is scanned again from the start when its catalog changed underneath.
+priv const MAX_RESTARTS: u64 = 3
+
+/// Scans one volume, passing on every item that fits. `.None` when it was called off or could not
+/// be done, else how many matches had a folder macOS would not name.
+pub fn scan_volume(
+    volume: Volume, q: Query, edge: Borders, wanted: () -> bool, big: std.sync.Mutex<u64>, emit: (move Vec<Group>) -> (),
+) -> Option<Gaps> needs { Darwin, std.sys.Process } {
+    let scan = Scan.open(volume.path)
+    let paths = Resolver.new()
+    let kit = Kit.new()
+    let types = kinds()
+    let restarts: u64 = 0
+    let gaps = Gaps {}
+    while wanted() {
+        let found: Vec<Found> = []
+        let step = scan.next({ name => kit.name_fits(q, name) }, mut found)
+        paths.forget()
+        let groups: Vec<Group> = []
+        for i in 0..found.len() {
+            if i % 256 == 0 && !wanted() { return .None }
+            let f = found[i]
+            // A volume's own root is no result.
+            if f.id <= 2 { continue }
+            let at: Result<str, i32> = try { .Ok(paths.folder(f, edge, volume.path == DATA)?) } catch { std.os.Errno { code } => .Err(code) }
+            match move at {
+                .Err(code) => if code != ENOENT { gaps.unchecked += 1 }
+                .Ok(folder) => {
+                    let place = Folder { volume: 0, path: move folder }
+                    if q.is_name_only() || kit.rest_fits(q, types, place, std.bytes.of_str(f.name), f.kind, .None, big, wanted) {
+                        let item = Item { name: f.name.clone(), dir: f.kind == DT_DIR }
+                        groups.push(Group { folder: place.path.clone(), items: [move item] })
+                    }
+                }
+            }
+        }
+        if !groups.is_empty() { emit(move groups) }
+        match step {
+            .More => {}
+            .Finished => {
+                gaps.unchecked += kit.unchecked
+                return .Some(gaps)
+            }
+            .Failed(code) => {
+                if code != EBUSY || restarts == MAX_RESTARTS { return .None }
+                restarts += 1
+                gaps = Gaps {}
+                scan.restart()
+            }
+        }
+    }
+    .None
+}

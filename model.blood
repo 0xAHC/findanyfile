@@ -1,0 +1,683 @@
+/// The app's state and every decision in it, free of I/O: `update` answers with `Act`s for the
+/// main loop to carry out, and `receive` takes in what the workers send.
+namespace findanyfile
+
+pub const ROW_H: f32 = 24.0
+pub const INDENT: f32 = 16.0
+pub const LIST_PAD: f32 = 10.0
+
+@derive(Copy, Eq, Show)
+pub enum Key { Up, Down, Left, Right, PageUp, PageDown, Home, End, Preview, Trash, Delete, Reveal, Hide }
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// Rules are named by their id: rows move as others come and go.
+    SetValue { id: u64, value: str }
+    SetField { id: u64, field: Field }
+    SetOp { id: u64, op: Op }
+    SetKind { id: u64, kind: u64 }
+    OpenMenu { id: u64, menu: Menu, x: f32, y: f32 }
+    ChooseFile(u64)
+    AddRule { after: u64 }
+    DropRule(u64)
+    Search
+    Stop
+    /// Keyboard focus moved into or out of the results.
+    ListFocus(bool)
+    ToField
+    ToList
+    Press { x: f32, y: f32, clicks: u32 }
+    Wheel(f32)
+    /// Drags the scroll bar: how far down the list, 0 to 1.
+    ScrollTo(f32)
+    Act(Key)
+    ConfirmDelete
+    CancelDelete
+    ShowHidden
+    DismissError
+    OpenSettings
+    Resized(f32)
+    Tick
+}
+
+/// Which of a rule's menus.
+@derive(Copy, Eq, Show)
+pub enum Menu { Field, Op, Kind }
+
+/// What the main loop does outside the state.
+@derive(Eq, Show)
+pub enum Act {
+    Start { generation: u64, rules: Vec<Rule> }
+    Cancel
+    /// Opens a menu with its top left corner at `x`, `y` from the window's top left.
+    OpenMenu { id: u64, menu: Menu, x: f32, y: f32 }
+    ChooseFile(u64)
+    Measure { generation: u64, path: str }
+    Remove { how: Removal, path: str }
+    Reveal(str)
+    TogglePreview(str)
+    FollowPreview(str)
+    OpenSettings
+}
+
+/// Where keyboard focus should go after an update.
+@derive(Copy, Eq, Show)
+pub enum Focus { Keep, Rule(u64), List, Dialog }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Running, Stopped, Done }
+
+pub struct State {
+    pub rules: Vec<Rule> = [Rule { id: 1 }]
+    priv next_id: u64 = 2
+    /// What is wrong with each rule, empty where nothing is; no list when nothing is at all.
+    pub problems: Vec<str> = []
+    /// What the results are for, when one word says it.
+    pub searched: str = ""
+    /// The number of results to stop at, or 0, and whether the search stopped there.
+    pub amount: u64 = 0
+    pub limited: bool = false
+    pub show_sizes: bool = false
+    /// Items whose size is being added up.
+    priv measuring: Vec<u32> = []
+    pub script_failures: u64 = 0
+    pub script_error: str = ""
+    pub phase: Phase = .Idle
+    pub generation: u64 = 0
+    pub tree: Tree
+    pub volumes: Vec<Volume> = []
+    /// How each volume ended; `.None` while it runs.
+    pub ends: Vec<Option<End>> = []
+    pub listed: bool = false
+    /// Why no volume could be listed.
+    pub list_error: Option<i32> = .None
+    pub started_ns: u64 = 0
+    pub now_ns: u64 = 0
+
+    pub selected: u32 = NONE
+    pub scroll: f32 = 0.0
+    pub list_h: f32 = 400.0
+    pub list_focus: bool = false
+
+    /// Paths the user hid, kept until shown again, and the matches they cover.
+    pub hidden: Set<str>
+    priv covered: Vec<Hit> = []
+    /// Paths removed during this search, which a late result must not bring back.
+    priv removed: Set<str>
+    /// Paths being trashed or deleted now.
+    pub busy: Set<str>
+    /// The path a permanent delete waits to be confirmed for.
+    pub confirm: Option<str> = .None
+    pub error: Option<str> = .None
+    pub full_access: bool = true
+    pub dark: bool = true
+    pub acts: Vec<Act> = []
+    pub focus: Focus = .Keep
+    priv dirty: bool = false
+}
+
+pub fn State.new() -> State { State { tree: Tree.new(), hidden: Set.new(), removed: Set.new(), busy: Set.new() } }
+
+/// Whether the clock and results need regular redraws.
+pub fn State.is_active(s: State) -> bool { s.phase == .Running || !s.busy.is_empty() }
+
+pub fn State.elapsed_ns(s: State) -> u64 { std.u64.saturating_sub(s.now_ns, s.started_ns) }
+
+/// Whether `set` holds `path` or a folder above it.
+priv fn covers(set: Set<str>, path: str) -> bool {
+    if set.is_empty() { return false }
+    let at = path.len()
+    while at > 0 {
+        if (at == path.len() || path.byte(at) == '/') && set.contains(path[0..at]) { return true }
+        at -= 1
+    }
+    false
+}
+
+// ---- results coming in ----
+
+priv fn add_hit(mut s: State, move h: Hit) {
+    if s.limited || covers(s.removed, h.path) { return }
+    if covers(s.hidden, h.path) { s.covered.push(move h); return }
+    if s.tree.add(h.path, h.dir) { count_hit(mut s) }
+}
+
+priv fn count_hit(mut s: State) {
+    s.dirty = true
+    if s.amount > 0 && s.tree.count() >= s.amount && s.phase == .Running {
+        s.limited = true
+        s.phase = .Done
+        s.acts.push(.Cancel)
+    }
+}
+
+priv fn add_group(mut s: State, move g: Group) {
+    if !s.removed.is_empty() || !s.hidden.is_empty() {
+        for i in move g.items { add_hit(mut s, Hit { path: "${g.folder}/${i.name}", dir: i.dir }) }
+        return
+    }
+    if s.limited { return }
+    let parent = s.tree.folder(g.folder)
+    for i in g.items {
+        if s.tree.add_in(parent, i.name, i.dir) { count_hit(mut s) }
+        if s.limited { return }
+    }
+}
+
+/// Takes in one worker event. Events of an older search are dropped, except finished removals.
+pub fn State.receive(mut s: State, move e: Event) {
+    match move e {
+        .Volumes { generation, volumes } => {
+            if generation != s.generation || s.phase != .Running { return }
+            s.ends = [Option<End>.None for _v in volumes]
+            s.volumes = move volumes
+            s.listed = true
+            finish_if_done(mut s)
+        }
+        .NoVolumes { generation, code } => {
+            if generation != s.generation || s.phase != .Running { return }
+            s.list_error = .Some(code)
+            s.phase = .Done
+        }
+        .Found { generation, groups } => {
+            if generation != s.generation || s.phase != .Running { return }
+            for g in move groups { add_group(mut s, move g) }
+        }
+        .ScriptFailed { generation, count, why } => {
+            if generation != s.generation { return }
+            s.script_failures += count
+            if s.script_error == "" { s.script_error = move why }
+        }
+        .Measured { generation, path, size } => {
+            if generation != s.generation { return }
+            let .Some(id) = s.tree.find(path) else { s.measuring = []; return }
+            s.measuring.retain { m => m != id }
+            if size is .Some(n) { s.tree.sizes.insert(id, n) }
+        }
+        .Ended { generation, index, end } => {
+            if generation != s.generation || s.phase != .Running || index >= s.ends.len() { return }
+            s.ends[index] = .Some(end)
+            finish_if_done(mut s)
+        }
+        .Removed { how, path, error } => {
+            let _ = s.busy.remove(path)
+            if move error is .Some(why) {
+                let name = one_line(volume_name(path))
+                s.error = .Some(match how {
+                    .Trash => "Couldn’t move “$name” to the Trash: $why"
+                    .Delete => "Couldn’t delete “$name”: $why"
+                })
+                return
+            }
+            let _ = s.removed.insert(path.clone())
+            if s.tree.find(path) is .Some(id) { take_out(mut s, id) }
+        }
+    }
+}
+
+priv fn finish_if_done(mut s: State) {
+    for i in 0..s.volumes.len() {
+        if s.volumes[i].plan == .Search && s.ends[i] is .None { return }
+    }
+    s.phase = .Done
+}
+
+/// How many folders are added up at once.
+priv const MEASURES: u64 = 4
+
+/// Asks for the sizes of the results on screen, a few at a time.
+pub fn State.measure_visible(mut s: State) {
+    if !s.show_sizes || s.tree.rows.is_empty() { return }
+    let first = (s.scroll / ROW_H).to_u64()
+    for r in first..std.num.min(first + (s.list_h / ROW_H).to_u64() + 2, s.tree.rows.len()) {
+        if s.measuring.len() >= MEASURES { return }
+        let id = s.tree.rows[r].node
+        if !s.tree.nodes[id].hit || s.tree.sizes.contains(id) || s.measuring.contains(id) { continue }
+        s.measuring.push(id)
+        s.acts.push(.Measure { generation: s.generation, path: s.tree.path(id) })
+    }
+}
+
+/// Brings the rows up to date, holding still what the user looks at: the selected row if it is on
+/// screen, else the top row. A list never scrolled stays at its top.
+pub fn State.settle(mut s: State) {
+    if !s.dirty { return }
+    s.dirty = false
+    let top = (s.scroll / ROW_H).to_u64()
+    let held: u32 = NONE
+    if s.tree.row(s.selected) is .Some(r) && row_on_screen(s, r) {
+        held = s.selected
+    } else if s.scroll > 0.0 && top < s.tree.rows.len() {
+        held = s.tree.rows[top].node
+    }
+    let before = s.tree.row(held)
+    s.tree.layout()
+    if before is .Some(b) && s.tree.row(held) is .Some(a) {
+        s.scroll += (a.to_f32() - b.to_f32()) * ROW_H
+    }
+    clamp_scroll(mut s)
+}
+
+priv fn row_on_screen(s: State, row: u64) -> bool {
+    let y = row.to_f32() * ROW_H - s.scroll
+    y > 0.0 - ROW_H && y < s.list_h
+}
+
+pub fn State.max_scroll(s: State) -> f32 { std.num.max(s.tree.rows.len().to_f32() * ROW_H - s.list_h, 0.0) }
+
+priv fn clamp_scroll(mut s: State) { s.scroll = std.num.clamp(s.scroll, 0.0, s.max_scroll()) }
+
+// ---- selection ----
+
+/// The selected row, following the selection into whichever row shows it now.
+pub fn State.selected_row(s: State) -> Option<u64> { s.tree.row(s.selected) }
+
+/// The item actions apply to: the last folder of a chain, or the row's only item.
+pub fn State.target(s: State) -> Option<u32> {
+    let .Some(r) = s.selected_row() else { return .None }
+    .Some(s.tree.rows[r].node)
+}
+
+/// Whether the selection may be trashed or deleted now.
+pub fn State.can_remove(s: State) -> bool {
+    let .Some(id) = s.target() else { return false }
+    s.tree.can_remove(id) && !covers(s.busy, s.tree.path(id))
+}
+
+priv fn select_row(mut s: State, row: u64) {
+    if s.tree.rows.is_empty() { s.selected = NONE; s.acts.push(.FollowPreview("")); return }
+    let r = std.num.min(row, s.tree.rows.len() - 1)
+    let node = s.tree.rows[r].node
+    let changed = node != s.selected
+    s.selected = node
+    let y = r.to_f32() * ROW_H
+    if y < s.scroll { s.scroll = y }
+    if y + ROW_H > s.scroll + s.list_h { s.scroll = y + ROW_H - s.list_h }
+    clamp_scroll(mut s)
+    if changed { s.acts.push(.FollowPreview(s.tree.path(node))) }
+}
+
+/// Removes `id` from view; a selection inside it moves on to what takes its place.
+priv fn take_out(mut s: State, id: u32) {
+    s.dirty = true
+    s.settle()
+    let was = s.selected_row()
+    let _ = s.tree.remove(id)
+    s.measuring.retain { m => m != id }
+    s.dirty = true
+    s.settle()
+    if was is .Some(r) && s.tree.row(s.selected) is .None { select_row(mut s, r) }
+}
+
+priv fn open_row(mut s: State, r: u64, open: bool) {
+    let row = s.tree.rows[r]
+    let node = s.tree.nodes[row.node]
+    if node.kids.is_empty() || node.open == open { return }
+    s.tree.set_open(row, open)
+    s.tree.layout()
+    // Closing a folder over the selection selects the folder.
+    if s.selected != NONE && s.tree.row(s.selected) is .None && s.tree.nearest_row(s.selected) is .Some(up) {
+        select_row(mut s, up)
+    }
+    clamp_scroll(mut s)
+}
+
+// ---- the user's side ----
+
+/// The rule at `id`'s place in the list.
+priv fn rule_at(s: State, id: u64) -> Option<u64> { std.slice.find_index(s.rules, { r => r.id == id }) }
+
+/// Whether the rules say anything to search for.
+pub fn State.can_search(s: State) -> bool {
+    std.slice.any(s.rules, { r => match r.field {
+        .Invisibles | .Packages | .Trash => r.op == .Only
+        .CaseNames | .AccentNames | .Amount | .FolderSizes => false
+        _ => !r.is_blank()
+    } })
+}
+
+/// Whether `field` can be chosen for the rule `id`: an option only fits in once.
+pub fn State.can_choose(s: State, id: u64, field: Field) -> bool {
+    !field.is_option() || !std.slice.any(s.rules, { r => r.field == field && r.id != id })
+}
+
+priv fn edit(mut s: State, id: u64, change: (mut Rule) -> ()) {
+    let .Some(i) = rule_at(s, id) else { return }
+    change(mut s.rules[i])
+    if i < s.problems.len() { s.problems[i] = "" }
+}
+
+priv fn start(mut s: State) {
+    if !s.can_search() { return }
+    let bad = problems(s.rules)
+    s.problems = bad.clone()
+    if !bad.is_empty() {
+        // The results on show stay: nothing was searched.
+        if std.slice.find_index(bad, { why => why != "" }) is .Some(i) { s.focus = .Rule(s.rules[i].id) }
+        return
+    }
+    s.generation += 1
+    let said = [r.value.trim() for r in s.rules if r.input() == .Text && !r.is_blank() && !r.field.is_option()]
+    s.searched = if said.len() == 1 && s.rules.len() == 1 { said[0].clone() } else { "" }
+    s.amount = 0
+    s.show_sizes = false
+    for r in s.rules {
+        if r.field == .Amount { s.amount = std.num.parse_u64(r.value.trim()) ?? 0 }
+        if r.field == .FolderSizes { s.show_sizes = r.op == .Yes }
+    }
+    s.limited = false
+    s.measuring = []
+    s.script_failures = 0
+    s.script_error = ""
+    s.phase = .Running
+    s.tree = Tree.new()
+    s.volumes = []
+    s.ends = []
+    s.listed = false
+    s.list_error = .None
+    s.started_ns = s.now_ns
+    s.selected = NONE
+    s.scroll = 0.0
+    s.covered = []
+    s.removed = Set.new()
+    s.confirm = .None
+    s.error = .None
+    s.acts.push(.FollowPreview(""))
+    s.acts.push(.Start { generation: s.generation, rules: [r.clone() for r in s.rules if !r.is_blank()] })
+}
+
+priv fn begin_removal(mut s: State, how: Removal, path: str) {
+    // Looked up again: the tree may have changed since a confirmation was asked for.
+    let .Some(id) = s.tree.find(path) else { return }
+    if !s.tree.can_remove(id) || covers(s.busy, path) { return }
+    let _ = s.busy.insert(path.clone())
+    s.error = .None
+    s.acts.push(.Remove { how, path: path.clone() })
+}
+
+priv fn hide(mut s: State, id: u32) {
+    let path = s.tree.path(id)
+    let _ = s.hidden.insert(move path)
+    s.settle()
+    let was = s.selected_row()
+    let hits = s.tree.remove(id)
+    for h in move hits { s.covered.push(move h) }
+    s.dirty = true
+    s.settle()
+    if was is .Some(r) { select_row(mut s, r) }
+}
+
+priv fn act(mut s: State, key: Key) {
+    let rows = s.tree.rows.len()
+    let page = std.num.max((s.list_h / ROW_H).to_u64(), 2) - 1
+    let at = s.selected_row()
+    match key {
+        .Down => select_row(mut s, if at is .Some(r) { r + 1 } else { 0 })
+        .Up => select_row(mut s, if at is .Some(r) { std.u64.saturating_sub(r, 1) } else { 0 })
+        .PageDown => select_row(mut s, (at ?? 0) + page)
+        .PageUp => select_row(mut s, std.u64.saturating_sub(at ?? 0, page))
+        .Home => select_row(mut s, 0)
+        .End => select_row(mut s, std.u64.saturating_sub(rows, 1))
+        _ => {
+            let .Some(r) = at else { return }
+            let row = s.tree.rows[r]
+            let path = s.tree.path(row.node)
+            let open = s.tree.nodes[row.node].open && s.tree.has_kids(row.node)
+            match key {
+                .Right => if open { select_row(mut s, r + 1) } else { open_row(mut s, r, true) }
+                .Left => {
+                    if open { open_row(mut s, r, false) }
+                    else if s.tree.row(s.tree.nodes[row.head].parent) is .Some(up) { select_row(mut s, up) }
+                }
+                .Preview => s.acts.push(.TogglePreview(move path))
+                .Reveal => s.acts.push(.Reveal(move path))
+                .Hide => hide(mut s, row.node)
+                .Trash => if s.can_remove() { begin_removal(mut s, .Trash, path) }
+                .Delete => if s.can_remove() {
+                    s.confirm = .Some(move path)
+                    s.focus = .Dialog
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn State.update(mut s: State, move msg: Msg) {
+    // An open confirmation takes nothing but its answer.
+    if s.confirm is .Some(_) {
+        match msg {
+            .ConfirmDelete | .CancelDelete | .Resized(_) | .ListFocus(_) | .Tick => {}
+            _ => return
+        }
+    }
+    match move msg {
+        .SetValue { id, value } => edit(mut s, id) { mut r => r.value = value.clone() }
+        .SetField { id, field } => if s.can_choose(id, field) {
+            edit(mut s, id) { mut r => r = r.with_field(field) }
+            s.focus = .Rule(id)
+        }
+        .SetOp { id, op } => {
+            edit(mut s, id) { mut r => r.op = op }
+            s.focus = .Rule(id)
+        }
+        .SetKind { id, kind } => edit(mut s, id) { mut r => r.kind = kind }
+        .OpenMenu { id, menu, x, y } => s.acts.push(.OpenMenu { id, menu, x, y })
+        .ChooseFile(id) => s.acts.push(.ChooseFile(id))
+        .AddRule { after } => {
+            let id = s.next_id
+            s.next_id += 1
+            let at = (rule_at(s, after) ?? (s.rules.len() - 1)) + 1
+            s.rules.insert(at, Rule { id }) catch { NotFound {} => return }
+            s.problems = []
+            s.focus = .Rule(id)
+        }
+        .DropRule(id) => {
+            let .Some(i) = rule_at(s, id) else { return }
+            s.problems = []
+            s.rules.retain { r => r.id != id }
+            // The last rule goes back to an empty name instead.
+            if s.rules.is_empty() { s.rules.push(Rule { id }) }
+            s.focus = .Rule(s.rules[std.num.min(i, s.rules.len() - 1)].id)
+        }
+        .Search => start(mut s)
+        .Stop => if s.phase == .Running {
+            s.phase = .Stopped
+            s.acts.push(.Cancel)
+        }
+        .ListFocus(on) => s.list_focus = on
+        .ToField => s.focus = .Rule(s.first_field())
+        .ToList => if !s.tree.rows.is_empty() {
+            s.focus = .List
+            if s.selected_row() is .None { select_row(mut s, 0) }
+        }
+        .Press { x, y, clicks } => {
+            s.focus = .List
+            let r = std.num.max((y + s.scroll) / ROW_H, 0.0).to_u64()
+            if r >= s.tree.rows.len() { return }
+            let row = s.tree.rows[r]
+            let edge = LIST_PAD + row.depth.to_f32() * INDENT
+            let on_arrow = x >= edge - 4.0 && x < edge + INDENT
+            let open = s.tree.nodes[row.node].open
+            if s.tree.has_kids(row.node) && (on_arrow || clicks == 2) { open_row(mut s, r, !open) }
+            if !on_arrow || !s.tree.has_kids(row.node) { select_row(mut s, r) }
+        }
+        .Wheel(dy) => { s.scroll += dy; clamp_scroll(mut s) }
+        .ScrollTo(at) => { s.scroll = at * s.max_scroll(); clamp_scroll(mut s) }
+        .Act(key) => {
+            act(mut s, key)
+            if s.confirm is .None { s.focus = .List }
+        }
+        .ConfirmDelete => {
+            if std.mem.take(mut s.confirm) is .Some(path) { begin_removal(mut s, .Delete, path) }
+            s.focus = .List
+        }
+        .CancelDelete => { s.confirm = .None; s.focus = .List }
+        .ShowHidden => {
+            s.hidden = Set.new()
+            let back = std.mem.take(mut s.covered)
+            for h in move back { add_hit(mut s, move h) }
+            s.settle()
+        }
+        .DismissError => s.error = .None
+        .OpenSettings => s.acts.push(.OpenSettings)
+        .Resized(h) => { s.list_h = h; clamp_scroll(mut s) }
+        .Tick => {}
+    }
+}
+
+/// What a rule's menu lists, and which line is current.
+pub fn State.menu_entries(s: State, id: u64, menu: Menu) -> Option<(Vec<MenuEntry>, Option<u64>)> {
+    let .Some(i) = rule_at(s, id) else { return .None }
+    let r = s.rules[i]
+    let out: Vec<MenuEntry> = []
+    let now: Option<u64> = .None
+    match menu {
+        .Field => for g in field_groups() {
+            if !out.is_empty() { out.push(.Line) }
+            for f in g {
+                if f == r.field { now = .Some(out.len()) }
+                out.push(.Choice { title: f.title(), enabled: s.can_choose(id, f) })
+            }
+        }
+        .Op => for op in r.field.ops() {
+            if op == r.op { now = .Some(out.len()) }
+            out.push(.Choice { title: op_title(r.field, op), enabled: true })
+        }
+        .Kind => for k in kinds() {
+            if out.len() == r.kind { now = .Some(out.len()) }
+            out.push(.Choice { title: k.title.clone(), enabled: true })
+        }
+    }
+    .Some((out, now))
+}
+
+/// Takes in the line chosen from `menu_entries`.
+pub fn State.pick_line(mut s: State, id: u64, menu: Menu, line: u64) {
+    match menu {
+        .Field => {
+            let at: u64 = 0
+            for g in field_groups() {
+                if line >= at && line - at < g.len() { s.update(.SetField { id, field: g[line - at] }); return }
+                at += g.len() + 1
+            }
+        }
+        .Op => if rule_at(s, id) is .Some(i) {
+            let ops = s.rules[i].field.ops()
+            if line < ops.len() { s.update(.SetOp { id, op: ops[line] }) }
+        }
+        .Kind => if line < kinds().len() { s.update(.SetKind { id, kind: line }) }
+    }
+}
+
+/// The first rule with something to type in, or the first of all.
+pub fn State.first_field(s: State) -> u64 {
+    for r in s.rules { if r.input() == .Text { return r.id } }
+    s.rules[0].id
+}
+
+// ---- words ----
+
+priv fn join_names(names: Vec<str>) -> str { std.text.join(names, ", ") }
+
+/// `16219` as `16,219`.
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn seconds(ns: u64) -> str {
+    let tenths = ns / 100_000_000
+    "${tenths / 10}.${tenths % 10} s"
+}
+
+/// `1234567` bytes as `1.2 MB`, in thousands as Finder counts.
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1000 { return if bytes == 1 { "1 byte" } else { "$bytes bytes" } }
+    let unit: u64 = 1000
+    let names = ["KB", "MB", "GB", "TB", "PB", "EB"]
+    let i: u64 = 0
+    while bytes / unit >= 1000 && i + 1 < names.len() { unit *= 1000; i += 1 }
+    let tenths = bytes / (unit / 10)
+    if tenths >= 100 || i == 0 { "${bytes / unit} ${names[i]}" } else { "${tenths / 10}.${tenths % 10} ${names[i]}" }
+}
+
+/// The line under the rules.
+pub fn State.status(s: State) -> str {
+    let n = s.tree.count()
+    let found = if n == 1 { "1 match" } else { "${grouped(n)} matches" }
+    match s.phase {
+        .Idle => "Searches every disk in this Mac. Press Return to start."
+        .Running => {
+            let on = [s.volumes[i].name.clone() for i in 0..s.volumes.len() if s.volumes[i].plan == .Search && s.ends[i] is .None]
+            let place = if on.is_empty() { "" } else { " ${join_names(on)}" }
+            // A permission question holds up the folder it is about, and may sit behind other windows.
+            let asked = if !s.full_access && s.elapsed_ns() > 10_000_000_000 { "macOS may be asking you for access · " } else { "" }
+            "$found · ${seconds(s.elapsed_ns())} · ${asked}searching$place…"
+        }
+        .Stopped => "$found · stopped after ${seconds(s.elapsed_ns())}, so results are incomplete"
+        .Done => {
+            let what = if s.searched == "" { "" } else { " for “${s.searched}”" }
+            let took = "$found$what in ${seconds(s.elapsed_ns())}"
+            if s.limited { return "$took · stopped at the limit, there may be more" }
+            let g = s.gaps()
+            let parts: Vec<str> = []
+            if g.unread > 0 { parts.push("${plural(g.unread, "folder")} couldn’t be read") }
+            if g.unchecked > 0 { parts.push("${plural(g.unchecked, "item")} couldn’t be checked") }
+            if g.cloud > 0 { parts.push("${plural(g.cloud, "item")} only in the cloud") }
+            if !parts.is_empty() { return "$took · ${join_names(parts)}" }
+            if s.is_complete() { took } else { "$took, but results are incomplete" }
+        }
+    }
+}
+
+priv fn plural(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "${grouped(n)} ${what}s" } }
+
+/// What every volume searched left out.
+pub fn State.gaps(s: State) -> Gaps {
+    let g = Gaps {}
+    for e in s.ends { if e is .Some(.Complete(more)) { g = g.plus(more) } }
+    g
+}
+
+/// Whether every volume it meant to search was scanned to the end.
+pub fn State.is_complete(s: State) -> bool {
+    if s.phase != .Done || s.limited || s.script_failures > 0 || s.list_error is .Some(_) { return false }
+    for i in 0..s.volumes.len() {
+        if s.volumes[i].plan != .Search { continue }
+        match s.ends[i] {
+            .Some(.Complete(gaps)) => if !gaps.is_empty() { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// What was left out and why, or an empty string. `words` turns an errno into text.
+pub fn State.notes(s: State, words: |i32| -> str) -> str {
+    if s.list_error is .Some(code) { return "Couldn’t list the disks: ${words(code)}" }
+    let skipped: Vec<str> = []
+    let broken: Vec<str> = []
+    for i in 0..s.volumes.len() {
+        let name = s.volumes[i].name
+        match s.volumes[i].plan {
+            .TimeMachine => skipped.push("$name (Time Machine)")
+            .Network => skipped.push("$name (network)")
+            .Search => match s.ends[i] {
+                .Some(.Failed { code }) => broken.push("$name (${words(code)})")
+                .Some(.Complete(_)) => {}
+                .None => {}
+            }
+        }
+    }
+    let parts: Vec<str> = []
+    if s.script_failures > 0 { parts.push("The script failed on ${plural(s.script_failures, "item")}: ${s.script_error}") }
+    if !broken.is_empty() { parts.push("Couldn’t search ${join_names(broken)}") }
+    if !skipped.is_empty() { parts.push("Not searched: ${join_names(skipped)}") }
+    std.text.join(parts, " · ")
+}

@@ -1,0 +1,401 @@
+/// Walks volumes in parallel. Each worker goes down its own stack of folders and gives half of it
+/// away when another runs out, so all stay busy to the end.
+namespace findanyfile
+
+/// A result: a name in its folder.
+@derive(Eq, Show)
+pub struct Item { pub name: str, pub dir: bool }
+
+/// Results that share a folder.
+@derive(Eq, Show)
+pub struct Group { pub folder: str, pub items: Vec<Item> }
+
+/// Where a walk must not go down: every mount point is another volume, and the folders macOS joins
+/// from the Data volume into `/` are read on the Data volume only.
+pub struct Borders {
+    pub mounts: Set<str>
+    /// From each such folder's place on the Data volume to the path everyone knows.
+    pub joined: Map<str, str>
+    pub joined_paths: Set<str>
+}
+
+pub const DATA: str = "/System/Volumes/Data"
+
+/// `lines` is the text of `/usr/share/firmlinks`: a path, a tab, and its place on the Data volume.
+pub fn Borders.from(mounts: Vec<str>, lines: str) -> Borders {
+    let b = Borders { mounts: Set.new(), joined: Map.new(), joined_paths: Set.new() }
+    for m in mounts { let _ = b.mounts.insert(m.clone()) }
+    for l in lines.lines() {
+        let halves = l.split("\t")
+        if halves.len() != 2 { continue }
+        b.joined.insert("$DATA/${halves[1]}", halves[0].clone())
+        let _ = b.joined_paths.insert(halves[0].clone())
+    }
+    b
+}
+
+pub fn borders() -> Borders needs { Darwin } fails { std.os.Errno } {
+    let lines = read_file("/usr/share/firmlinks", 64 * 1024) catch { std.os.Errno { .. } => [] }
+    Borders.from([m.path.clone() for m in list_mounts()?], std.text.from_utf8_lossy(lines))
+}
+
+/// Volumes walked together by one team, with how many workers.
+@derive(Eq, Show)
+pub struct Team { pub volumes: Vec<u64>, pub workers: u64 }
+
+/// The startup disk's volumes share one team, since they share a disk. More workers than processors
+/// slow each other down, and HFS+ peaks at six.
+pub fn plan_teams(volumes: Vec<Volume>, processors: u64) -> Vec<Team> {
+    let startup = Team { volumes: [], workers: processors }
+    let teams: Vec<Team> = []
+    for i in 0..volumes.len() {
+        let v = volumes[i]
+        if v.plan != .Search { continue }
+        if v.path == "/" || v.path.starts_with("/System/Volumes/") {
+            startup.volumes.push(i)
+        } else {
+            teams.push(Team { volumes: [i], workers: std.num.min(processors, 6) })
+        }
+    }
+    if !startup.volumes.is_empty() { teams.push(move startup) }
+    teams
+}
+
+/// What the workers of a team share.
+priv struct Shared {
+    waiting: std.sync.Channel<Folder>
+    /// Folders found and not read yet, anywhere.
+    left: std.sync.Atomic<u64>
+    idle: std.sync.Atomic<u64>
+    /// Held while searching a large archive, so that only one is in memory.
+    big: std.sync.Mutex<u64>
+    /// Set once nothing is left to find, by the walk or by the scan beside it.
+    done: std.sync.Atomic<bool>
+    /// Entries read so far, to foresee how long the walk will take.
+    seen: std.sync.Atomic<u64>
+    /// Set while the scan has the disk to itself.
+    paused: std.sync.Atomic<bool>
+    ended: std.sync.WaitFlag
+}
+
+priv fn Shared.finish(s: Shared) {
+    s.done.store(true, .Release)
+    s.waiting.close()
+    s.ended.notify_all()
+}
+
+/// What a worker, or a whole team, could not look at.
+@derive(Copy, Eq, Show)
+pub struct Gaps {
+    /// Folders macOS would not list.
+    pub unread: u64 = 0
+    /// Items a rule could not be tested on.
+    pub unchecked: u64 = 0
+    /// Files and folders whose contents are only in the cloud.
+    pub cloud: u64 = 0
+}
+
+pub fn Gaps.is_empty(g: Gaps) -> bool { g.unread + g.unchecked + g.cloud == 0 }
+
+pub fn Gaps.plus(a: Gaps, b: Gaps) -> Gaps {
+    Gaps { unread: a.unread + b.unread, unchecked: a.unchecked + b.unchecked, cloud: a.cloud + b.cloud }
+}
+
+priv const FLUSH_NS: u64 = 50_000_000
+priv const PAUSE_NS: u64 = 20_000_000
+priv const FLUSH_ITEMS: u64 = 1024
+
+/// Searches a team's volumes and sends everything found, then how each volume ended. When a newer
+/// search takes over it stops within moments and sends nothing more.
+pub fn search_team(
+    desk: Desk, events: std.sync.Channel<Event>, generation: u64, rules: Vec<Rule>, volumes: Vec<Volume>, team: Team,
+) needs { Darwin, std.tasks.Tasks, std.sys.Process } {
+    let query = match compile_here(rules) { .Ok(q) => q, .Err(_) => { fail_team(events, generation, team, EINVAL); return } }
+    let edge = borders() catch { std.os.Errno { code } => { fail_team(events, generation, team, code); return } }
+    let devices: Vec<u32> = []
+    let shared = Shared {
+        waiting: std.sync.Channel.new(0), left: std.sync.Atomic.new(0u64), idle: std.sync.Atomic.new(0u64)
+        big: std.sync.Mutex.new(0u64), done: std.sync.Atomic.new(false)
+        seen: std.sync.Atomic.new(0u64), paused: std.sync.Atomic.new(false), ended: std.sync.WaitFlag.new()
+    }
+    let failed: Vec<Option<i32>> = []
+    for v in 0..team.volumes.len() {
+        let path = volumes[team.volumes[v]].path
+        let code: i32 = try {
+            let (fd, device) = open_folder(path)?
+            close_fd(fd)
+            devices.push(device)
+            0
+        } catch { std.os.Errno { code } => { devices.push(0u32); code } }
+        failed.push(if code == 0 { .None } else { .Some(code) })
+        if code != 0 { continue }
+        let _ = shared.left.fetch_add(1, .AcqRel)
+        let _ = shared.waiting.try_send(Folder { volume: v, path: if path == "/" { "" } else { path.clone() }, raw: path == DATA })
+    }
+    if shared.left.load(.Acquire) == 0 { shared.finish() }
+    let hfs = std.slice.any(team.volumes, { i => volumes[i].kind == "hfs" })
+    // One call for a whole folder's attributes beats one per item, unless a name has already
+    // ruled most of them out. HFS+ lists faster that way in any case.
+    let detailed = hfs || query.invisibles != .All || (query.needs_attrs() && !query.is_selective())
+    let totals: Vec<Vec<Gaps>> = []
+    // An HFS+ scan that returns every name is far slower than a walk.
+    let scans = !hfs && std.slice.all(team.volumes, { i => volumes[i].kind == "apfs" }) && query.suits_scan()
+    let scanned = false
+    scope {
+        let backup = fork {
+            scans && back_up(desk, events, generation, query, edge, volumes, team, failed, shared)
+        }
+        let crew: Vec<std.tasks.Task<Vec<Gaps>, std.tasks.NoError>> = []
+        for _i in 0..team.workers {
+            crew.push(fork { walk(desk, events, generation, query, edge, devices, shared, detailed) })
+        }
+        for t in move crew { totals.push(std.tasks.Task.join_ok(move t)) }
+        // Without this the scan would wait out its delay when a search is called off.
+        shared.finish()
+        scanned = std.tasks.Task.join_ok(move backup)
+    }
+    let Shared { waiting, big, ended, .. } = move shared
+    std.sync.WaitFlag.close(move ended)
+    std.sync.Channel.release(move waiting)
+    let _ = std.sync.Mutex.into_inner(move big)
+    if scanned || !is_current(desk, generation) { return }
+    for v in 0..team.volumes.len() {
+        let gaps = Gaps {}
+        for t in totals { gaps = gaps.plus(t[v]) }
+        let end: End = if failed[v] is .Some(code) { .Failed { code } } else { .Complete(gaps) }
+        send(events, .Ended { generation, index: team.volumes[v], end })
+    }
+}
+
+priv fn fail_team(events: std.sync.Channel<Event>, generation: u64, team: Team, code: i32) {
+    for i in team.volumes { send(events, .Ended { generation, index: i, end: .Failed { code } }) }
+}
+
+priv const EINVAL: i32 = 22
+
+/// Compiles rules with this Mac's clock, time zone and text folding.
+pub fn compile_here(rules: Vec<Rule>) -> Result<Query, Vec<str>> needs { Darwin } {
+    let now = Darwin.time(.None)
+    compile(rules, Here { now, clock: local_moment(now) }, { s, c, a => folded(s, c, a) }, { m => local_seconds(m) })
+}
+
+/// How often the walk's speed is checked, after a first moment to get going.
+priv const CHECK_NS: u64 = 1_000_000_000
+/// What a catalog scan reads in a second, whether or not the disk is cached.
+priv const SCAN_SPEED: u64 = 130_000
+
+/// Checks in a row without progress before a walk counts as stuck. macOS can take five seconds to
+/// decide about one folder.
+priv const MAX_STUCK: u64 = 7
+
+/// Whether a scan from the start would be done before a walk that has read `seen` of about `all`
+/// items, `last` of them in the last second. A walk of a cached disk is over four times as fast as
+/// a scan; one that has to fetch every folder from disk can take three times as long.
+pub fn scan_is_faster(all: u64, seen: u64, last: u64) -> bool {
+    // One in twenty counted items has no name to find.
+    let left = std.u64.saturating_sub(all - all / 16, seen)
+    left / std.num.max(last, 1) > all / SCAN_SPEED + 2
+}
+
+/// Whether a scan can answer: it knows names, and only looks further into the ones that fit.
+pub fn Query.suits_scan(q: Query) -> bool {
+    q.is_selective() && q.contents.is_empty() && q.scripts.is_empty() && q.depth == 0u32
+        && q.invisibles == .All && q.packages == .All && q.trash == .All
+}
+
+/// Watches the walk. When it turns out slower than a scan, pauses it and scans the volumes one after
+/// the other instead; the walk goes on if that fails. The window drops what both find.
+///
+/// Returns whether the scan got through everything. It has then sent how each volume ended itself:
+/// a worker can be held up in one folder for as long as macOS waits for an answer about access.
+priv fn back_up(
+    desk: Desk, events: std.sync.Channel<Event>, generation: u64, q: Query, edge: Borders, volumes: Vec<Volume>, team: Team
+    failed: Vec<Option<i32>>, shared: Shared,
+) -> bool needs { Darwin, std.sys.Process } {
+    let all: u64 = 0
+    for i in team.volumes { all += volumes[i].items }
+    let stuck: u64 = 0
+    if shared.ended.wait_timeout(CHECK_NS) { return false }
+    loop {
+        let before = shared.seen.load(.Relaxed)
+        if shared.ended.wait_timeout(CHECK_NS) || !is_current(desk, generation) { return false }
+        let now = shared.seen.load(.Relaxed)
+        stuck = if now - before < 1000 { stuck + 1 } else { 0 }
+        if stuck >= MAX_STUCK || (stuck == 0 && scan_is_faster(all, now, now - before)) { break }
+    }
+    shared.paused.store(true, .Release)
+    let ends: Vec<End> = []
+    for v in 0..team.volumes.len() {
+        if failed[v] is .Some(code) { ends.push(.Failed { code }); continue }
+        let some = scan_volume(volumes[team.volumes[v]], q, edge, { => is_current(desk, generation) }, shared.big) { move groups =>
+            send(events, .Found { generation, groups: move groups })
+        }
+        let .Some(gaps) = some else {
+            shared.paused.store(false, .Release)
+            return false
+        }
+        ends.push(.Complete(gaps))
+    }
+    shared.finish()
+    for v in 0..ends.len() { send(events, .Ended { generation, index: team.volumes[v], end: ends[v] }) }
+    true
+}
+
+/// One worker of a team. Returns what it could not look at, for each volume.
+priv fn walk(
+    desk: Desk, events: std.sync.Channel<Event>, generation: u64, q: Query, edge: Borders, devices: Vec<u32>, shared: Shared, detailed: bool,
+) -> Vec<Gaps> needs { Darwin, std.sys.Process } {
+    let w = Worker { kit: Kit.new(), lister: Lister.new(), gaps: [Gaps {} for _d in devices], kinds: kinds(), flushed_ns: std.perf.now_ns() }
+    let stack: Vec<Folder> = []
+    loop {
+        while shared.paused.load(.Acquire) && is_current(desk, generation) {
+            if shared.ended.wait_timeout(PAUSE_NS) { break }
+        }
+        if !is_current(desk, generation) || shared.done.load(.Acquire) { shared.waiting.close(); break }
+        let next = (try stack.pop()).ok()
+        if next is .None {
+            w.flush(events, generation)
+            let _ = shared.idle.fetch_add(1, .AcqRel)
+            next = (try shared.waiting.recv()).ok()
+            let _ = shared.idle.fetch_sub(1, .AcqRel)
+        }
+        let .Some(f) = next else { break }
+        let before = stack.len()
+        w.read_folder(q, edge, devices[f.volume], f, detailed, shared.big, mut stack, events, generation, { => is_current(desk, generation) && !shared.done.load(.Relaxed) })
+        let _ = shared.seen.fetch_add(w.read, .Relaxed)
+        let _ = shared.left.fetch_add(stack.len() - before, .AcqRel)
+        if shared.left.fetch_sub(1, .AcqRel) == 1 { shared.finish() }
+        if shared.idle.load(.Relaxed) > 0 && stack.len() > 1 { give_half(mut stack, shared.waiting) }
+        if std.perf.now_ns() - w.flushed_ns > FLUSH_NS { w.flush(events, generation) }
+    }
+    if is_current(desk, generation) { w.flush(events, generation) }
+    if w.kit.script_failures > 0 {
+        send(events, .ScriptFailed { generation, count: w.kit.script_failures, why: w.kit.script_error.clone() })
+    }
+    w.gaps
+}
+
+/// Passes on the oldest folders, which lead to the most work.
+priv fn give_half(mut stack: Vec<Folder>, waiting: std.sync.Channel<Folder>) {
+    let give = stack.len() / 2
+    let i: u64 = 0
+    for f in move std.mem.take(mut stack) {
+        if i < give { let _ = waiting.try_send(move f) } else { stack.push(move f) }
+        i += 1
+    }
+}
+
+priv struct Worker {
+    kit: Kit
+    lister: Lister
+    entries: Vec<Entry> = []
+    gaps: Vec<Gaps>
+    kinds: Vec<KindOf>
+    found: Vec<Group> = []
+    found_items: u64 = 0
+    flushed_ns: u64
+    /// Entries in the last folder.
+    read: u64 = 0
+}
+
+priv fn Worker.flush(mut w: Worker, events: std.sync.Channel<Event>, generation: u64) {
+    w.flushed_ns = std.perf.now_ns()
+    if w.found.is_empty() { return }
+    w.found_items = 0
+    send(events, .Found { generation, groups: std.mem.take(mut w.found) })
+}
+
+priv fn Worker.read_folder(
+    mut w: Worker, q: Query, edge: Borders, device: u32, f: Folder, detailed: bool, big: std.sync.Mutex<u64>, mut stack: Vec<Folder>,
+    events: std.sync.Channel<Event>, generation: u64, wanted: () -> bool,
+) needs { Darwin, std.sys.Process } {
+    let items: Vec<Item> = []
+    w.read = 0
+    let code: i32 = try {
+        let (fd, on) = open_folder(if f.path == "" { "/" } else { f.path })?
+        defer close_fd(fd)
+        // Mounted since the search began.
+        if on != device { return }
+        let more = true
+        while more && wanted() {
+            more = if detailed { w.lister.details(fd, mut w.entries)? } else { w.lister.names(fd, mut w.entries)? }
+            w.read += w.entries.len()
+            for i in 0..w.entries.len() {
+                let e = w.entries[i]
+                // A file system may leave the type out.
+                if e.kind == 0u8 {
+                    let path = f.child(std.text.from_utf8_lossy(w.lister.raw()[e.name_at..e.name_end]))
+                    e.kind = (stat_link(path) catch { std.os.Errno { .. } => continue }).kind
+                }
+                w.take(q, edge, f, e, big, mut stack, mut items, wanted)
+                if !q.contents.is_empty() || !q.scripts.is_empty() {
+                    // Slow tests: show each result as soon as it is known.
+                    if std.perf.now_ns() - w.flushed_ns > FLUSH_NS {
+                        w.keep(f.path, std.mem.take(mut items))
+                        w.flush(events, generation)
+                    }
+                }
+            }
+        }
+        0
+    } catch { std.os.Errno { code } => code }
+    if code == EDEADLK { w.gaps[f.volume].cloud += 1 }
+    // Gone, or replaced by something else, since it was listed.
+    else if code != 0 && code != ENOENT && code != ENOTDIR && code != ELOOP { w.gaps[f.volume].unread += 1 }
+    w.keep(f.path, move items)
+    if w.found_items >= FLUSH_ITEMS { w.flush(events, generation) }
+    w.gaps[f.volume].unchecked += std.mem.replace(mut w.kit.unchecked, 0)
+    w.gaps[f.volume].cloud += std.mem.replace(mut w.kit.cloud, 0)
+}
+
+priv fn Worker.keep(mut w: Worker, folder: str, move items: Vec<Item>) {
+    if items.is_empty() { return }
+    w.found_items += items.len()
+    w.found.push(Group { folder: folder.clone(), items: move items })
+}
+
+priv fn shown_by(s: Reach, inside: bool) -> bool { match s { .All => true, .Hide => !inside, .Only => inside } }
+
+/// Tests one entry, and queues it when it is a folder to go down into.
+priv fn Worker.take(
+    mut w: Worker, q: Query, edge: Borders, f: Folder, e: Entry, big: std.sync.Mutex<u64>, mut stack: Vec<Folder>, mut items: Vec<Item>, wanted: () -> bool,
+) needs { Darwin, std.sys.Process } {
+    let name: [u8] = w.lister.raw()[e.name_at..e.name_end]
+    let hidden = f.hidden || name[0] == '.' || (if e.attrs is .Some(a) { a.flags & UF_HIDDEN != 0u32 } else { false })
+    let home: Option<str> = .None
+    if e.kind == DT_DIR {
+        let path = f.child(std.text.from_utf8_lossy(name))
+        let raw = f.raw
+        if raw && edge.joined.lookup(path) is .Some(known) {
+            path = known.clone()
+            home = .Some(known)
+            raw = false
+        } else if !raw && edge.joined_paths.contains(path) {
+            // The Data volume reports this one.
+            return
+        }
+        let into = (q.depth == 0u32 || f.depth + 1u32 < q.depth) && !edge.mounts.contains(path)
+            && !(q.invisibles == .Hide && hidden)
+        if into {
+            let package = f.package || (q.packages != .All && w.kit.is_package(name))
+            let trash = f.trash || std.slice.eq(name, ".Trash") || std.slice.eq(name, ".Trashes")
+            if !(q.packages == .Hide && package) && !(q.trash == .Hide && trash) {
+                stack.push(Folder { volume: f.volume, path, depth: f.depth + 1u32, hidden, package, trash, raw })
+            }
+        }
+    }
+    if !shown_by(q.invisibles, hidden) || !shown_by(q.packages, f.package) || !shown_by(q.trash, f.trash) { return }
+    if !w.kit.name_fits(q, name) { return }
+    // The path everyone knows, for a folder joined into another place.
+    let folder: Option<str> = if home is .Some(known) { .Some(known[0..last_slash(known)].clone()) } else { .None }
+    if !q.is_name_only() {
+        let fits = if folder is .Some(p) {
+            w.kit.rest_fits(q, w.kinds, Folder { volume: f.volume, path: p.clone() }, name, e.kind, e.attrs, big, wanted)
+        } else {
+            w.kit.rest_fits(q, w.kinds, f, name, e.kind, e.attrs, big, wanted)
+        }
+        if !fits { return }
+    }
+    let item = Item { name: std.text.from_utf8_lossy(name), dir: e.kind == DT_DIR }
+    if folder is .Some(p) { w.keep(p, [move item]) } else { items.push(move item) }
+}

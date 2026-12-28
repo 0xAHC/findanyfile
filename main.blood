@@ -1,0 +1,125 @@
+/// The window loop: draws the state, carries out its acts, and feeds it worker events.
+namespace findanyfile
+
+/// More than any Mac's volumes twice over, so a new search never waits for workers still leaving
+/// the last one, and a slow disk or a long delete never holds up another volume.
+priv const WORKERS: u64 = 24
+priv const WIDTH: f32 = 860.0
+priv const HEIGHT: f32 = 620.0
+priv const TICK_NS: u64 = 50_000_000
+/// How long one frame may take in results, so a flood of them cannot stall the window.
+priv const INTAKE_NS: u64 = 10_000_000
+
+priv fn carry_out(
+    mut s: State, act: Act, desk: Desk, jobs: std.sync.Channel<Job>,
+) needs { Darwin, Mac } {
+    match act {
+        .Start { generation, rules } => {
+            s.started_ns = std.perf.now_ns()
+            s.now_ns = s.started_ns
+            desk.current.store(generation, .Release)
+            desk.viewed.store(generation, .Release)
+            let _ = jobs.try_send(.Search { generation, rules: rules.clone() })
+        }
+        .Cancel => desk.current.store(0, .Release)
+        .Measure { generation, path } => { let _ = jobs.try_send(.Measure { generation, path: path.clone() }) }
+        .OpenMenu { id, menu, x, y } => if s.menu_entries(id, menu) is .Some((entries, checked)) {
+            if pick_from_menu(entries, checked, x, y) is .Some(line) { s.pick_line(id, menu, line) }
+        }
+        .ChooseFile(id) => if choose_file() is .Some(path) { s.update(.SetValue { id, value: path }) }
+        .Remove { how, path } => {
+            let _ = desk.removing.fetch_add(1, .AcqRel)
+            let _ = jobs.try_send(.Remove { how, path: path.clone() })
+        }
+        .Reveal(path) => reveal_in_finder(path)
+        .TogglePreview(path) => toggle_preview(path)
+        .FollowPreview(path) => update_preview(path)
+        .OpenSettings => open_privacy_settings()
+    }
+}
+
+priv fn run(desk: Desk, jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, home: str) -> u8 needs { ui.WindowHost, Darwin, Mac } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = State.new()
+    s.dark = system_is_dark()
+    s.full_access = has_full_disk_access(home)
+    let notes = ""
+    let opened = false
+    let focused = false
+    s.list_h = list_height(s, HEIGHT, false)
+    while r.next(
+        mut s,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "Find Any File", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size { w: WIDTH, h: HEIGHT }, min: .Some(ui.app.Size { w: 760.0, h: 420.0 }), toolbar: .Unified {} }
+                theme: if s.dark { .Dark } else { .Light }
+            })
+            if s.is_active() { sh.every("tick", std.time.Duration { ns: TICK_NS.to_i64() }, .Tick) }
+        },
+        { _w, s, mut v => draw(s, notes, mut v) },
+        { mut s, move msg, mut cmds =>
+            s.update(move msg)
+            match s.focus {
+                .Keep => {}
+                .Rule(id) => cmds.focus(value_id(id))
+                .List => cmds.focus(list_id())
+                .Dialog => cmds.focus(cancel_id())
+            }
+            s.focus = .Keep
+        },
+    ) {
+        let .Some(info) = r.window(ui.app.MAIN) else { return if opened { 0 } else { 2 } }
+        let changed = false
+        if !opened {
+            opened = true
+            let _ = r.send(mut s, ui.app.MAIN, .ToField) { mut _s, move _m, mut cmds => cmds.focus(value_id(1)) }
+        }
+        for a in std.mem.take(mut s.acts) { carry_out(mut s, a, desk, jobs); changed = true }
+        if s.phase == .Running { s.now_ns = std.perf.now_ns(); changed = true }
+        let intake = std.perf.now_ns()
+        while std.perf.now_ns() - intake < INTAKE_NS {
+            let .Ok(e) = events.try_recv() else { break }
+            s.receive(move e)
+            changed = true
+        }
+        s.settle()
+        s.measure_visible()
+        let dark = system_is_dark()
+        if dark != s.dark { s.dark = dark; changed = true }
+        notes = s.notes { code => errno_text(code) }
+        // Coming back from System Settings may have changed this.
+        if info.focused && !focused { s.full_access = has_full_disk_access(home); changed = true }
+        focused = info.focused
+        let list_h = list_height(s, info.h, notes != "")
+        if list_h != s.list_h { s.update(.Resized(list_h)); changed = true }
+        if changed { r.invalidate_all() }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.Process = std.sys.SystemProcess, std.os.Libc, Darwin, Mac, std.tasks.Tasks = std.tasks.PoolTasks } {
+        never_download()
+        read_once()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let desk = Desk.new()
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+        let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+        let status = scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _i in 0..WORKERS { workers.push(fork { work(desk, jobs, events) }) }
+            let code = run(desk, jobs, events, home)
+            desk.current.store(0, .Release)
+            desk.viewed.store(0, .Release)
+            // A worker can be held up for as long as macOS waits for an answer about access.
+            if desk.removing.load(.Acquire) == 0 { std.os.exit(code) }
+            jobs.close()
+            for w in move workers { std.tasks.Task.join_ok(move w) }
+            code
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move events)
+        status
+    }
+}

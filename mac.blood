@@ -1,0 +1,49 @@
+/// The AppKit shim in `mac/shim.m`.
+namespace findanyfile
+
+pub shareable extern service Mac {
+    priv fn trash(@ptr path: [u8], mut err: [u8]) -> i32 = "faf_trash"
+    priv fn reveal(@ptr path: [u8]) = "faf_reveal"
+    priv fn open_privacy_settings() = "faf_open_privacy_settings"
+    priv fn is_dark() -> i32 = "faf_is_dark"
+    priv fn menu(@ptr labels: [u8], checked: i32, x: f64, y: f64) -> i32 = "faf_menu"
+    priv fn choose_file(mut path: [u8]) -> i32 = "faf_choose_file"
+    priv fn preview_visible() -> i32 = "faf_preview_visible"
+    priv fn preview_update(@ptr path: [u8]) = "faf_preview_update"
+    priv fn preview_toggle(@ptr path: [u8]) = "faf_preview_toggle"
+}
+
+/// Moves `path` to the Trash; the system's message when it refuses.
+pub fn move_to_trash(path: str) -> Option<str> needs { Mac } {
+    let err = Vec.filled<u8>(1024, 0u8)
+    if Mac.trash(cstring(path), mut err) == 0 { return .None }
+    .Some(text_at(err))
+}
+
+pub fn reveal_in_finder(path: str) needs { Mac } { Mac.reveal(cstring(path)) }
+pub fn open_privacy_settings() needs { Mac } { Mac.open_privacy_settings() }
+pub fn system_is_dark() -> bool needs { Mac } { Mac.is_dark() != 0 }
+pub fn toggle_preview(path: str) needs { Mac } { Mac.preview_toggle(cstring(path)) }
+/// Follows the selection while the preview is open; an empty path closes it.
+pub fn update_preview(path: str) needs { Mac } { Mac.preview_update(cstring(path)) }
+
+/// Opens a menu with its top left corner at `x`, `y` in the window, and waits for a choice.
+pub fn pick_from_menu(entries: Vec<MenuEntry>, checked: Option<u64>, x: f32, y: f32) -> Option<u64> needs { Mac } {
+    // A line each: `-` alone is a separator, and `!` marks one that can't be chosen.
+    let lines = [match e { .Line => "-", .Choice { title, enabled } => if enabled { " $title" } else { "!$title" } } for e in entries]
+    let at = Mac.menu(cstring(std.text.join(lines, "\n")), if checked is .Some(i) { i.to_i32() } else { -1 }, x.to_f64(), y.to_f64())
+    if at < 0 { .None } else { .Some(at.to_u64()) }
+}
+
+/// One line of a menu, counted from 0 with the separators.
+@derive(Eq, Show)
+pub enum MenuEntry {
+    Line
+    Choice { title: str, enabled: bool }
+}
+
+/// Asks for a file in an open panel.
+pub fn choose_file() -> Option<str> needs { Mac } {
+    let path = Vec.filled<u8>(4096, 0u8)
+    if Mac.choose_file(mut path) == 0 { .None } else { .Some(text_at(path)) }
+}

@@ -1,0 +1,500 @@
+/// Tests one item against the rules, cheapest first: name, path, kind, dates and size, tags and
+/// comments, contents, script.
+namespace findanyfile
+
+/// A folder waiting to be read. Its items inherit what it is inside of.
+@derive(Eq, Show)
+pub struct Folder {
+    /// Which of the group's volumes it is on.
+    pub volume: u64
+    /// `/` is the empty string, so that a child is always `path/name`.
+    pub path: str
+    /// Folders above it on its volume.
+    pub depth: u32 = 0u32
+    pub hidden: bool = false
+    pub package: bool = false
+    pub trash: bool = false
+    /// On the Data volume, outside what macOS shows as part of `/`.
+    pub raw: bool = false
+}
+
+pub fn Folder.child(f: Folder, name: str) -> str { "${f.path}/$name" }
+
+/// One worker's buffers and running totals.
+pub struct Kit {
+    priv folded: Vec<u8> = []
+    priv cased: Vec<u8> = []
+    priv types: Map<str, bool>
+    priv window: Vec<u8> = []
+    priv low: Vec<u8> = []
+    /// Items a rule could not be tested on: contents or attributes that would not read.
+    pub unchecked: u64 = 0
+    /// Files left alone because their contents are only in the cloud.
+    pub cloud: u64 = 0
+    /// Items the script failed on, and what it said first.
+    pub script_failures: u64 = 0
+    pub script_error: str = ""
+}
+
+pub fn Kit.new() -> Kit { Kit { types: Map.new() } }
+
+/// Where the extension's dot is, or the length without one. A leading dot starts a hidden name.
+priv fn dot_of(name: [u8]) -> u64 {
+    let at = name.len()
+    while at > 1 {
+        at -= 1
+        if name[at] == '.' { return if at + 1 == name.len() { name.len() } else { at } }
+    }
+    name.len()
+}
+
+priv fn part_of(name: [u8], part: Part) -> [u8] from { name } {
+    let dot = dot_of(name)
+    match part {
+        .Whole => name
+        .Base => name[0..dot]
+        .Extension => name[std.num.min(dot + 1, name.len())..name.len()]
+    }
+}
+
+/// Whether any name test is worth running before asking for attributes.
+pub fn Query.is_selective(q: Query) -> bool { std.slice.any(q.names, { n => !n.text.is_negative() }) }
+
+/// Whether a name decides alone.
+pub fn Query.is_name_only(q: Query) -> bool {
+    q.paths.is_empty() && !q.needs_attrs() && q.kinds.is_empty() && q.tags.is_empty() && q.comments.is_empty()
+        && q.contents.is_empty() && q.scripts.is_empty()
+}
+
+pub fn Query.needs_attrs(q: Query) -> bool { !q.times.is_empty() || !q.sizes.is_empty() }
+
+pub fn Kit.name_fits(mut k: Kit, q: Query, name: [u8]) -> bool needs { Darwin } {
+    if q.names.is_empty() { return true }
+    fold_into(name, q.keep_case, q.keep_accents, mut k.folded)
+    if std.slice.any(q.names, { n => n.text.regex is .Some(_) }) { fold_into(name, true, q.keep_accents, mut k.cased) }
+    for n in q.names {
+        let cased: [u8] = if n.text.regex is .Some(_) { k.cased } else { k.folded }
+        if !n.text.holds(part_of(k.folded, n.part), part_of(cased, n.part)) { return false }
+    }
+    true
+}
+
+priv fn text_fits(t: TextTest, texts: Vec<str>, keep_case: bool, keep_accents: bool) -> bool needs { Darwin } {
+    for s in texts {
+        if t.hits(folded(s, keep_case, keep_accents), folded(s, true, keep_accents)) { return !t.is_negative() }
+    }
+    t.is_negative()
+}
+
+/// Whether a folder called `name` is a package, by its extension.
+pub fn Kit.is_package(mut k: Kit, name: [u8]) -> bool needs { Darwin } { k.is_type(name, true, "com.apple.package") }
+
+priv fn Kit.is_type(mut k: Kit, name: [u8], folder: bool, kind: str) -> bool needs { Darwin } {
+    let ext = std.text.ascii_lower_str(std.text.from_utf8_lossy(part_of(name, .Extension)))
+    if ext == "" { return false }
+    let key = "$ext/$folder/$kind"
+    if k.types.lookup(key) is .Some(known) { return known }
+    let yes = findanyfile.is_type(ext, folder, kind)
+    // Extensions are few, but a disk full of random ones must not fill memory.
+    if k.types.len() > 20_000 { k.types = Map.new() }
+    k.types.insert(move key, yes)
+    yes
+}
+
+priv fn Kit.kind_fits(mut k: Kit, kind: KindOf, path: str, name: [u8], entry: u8) -> bool needs { Darwin } {
+    match kind.shape {
+        .File => entry == DT_REG
+        .Directory => entry == DT_DIR
+        .Package => entry == DT_DIR && k.is_package(name)
+        .Folder => entry == DT_DIR && !k.is_package(name)
+        .Symlink => entry == DT_LNK
+        .Alias => entry == DT_REG && is_finder_alias(path)
+        .AnyLink => entry == DT_LNK || (entry == DT_REG && is_finder_alias(path))
+        .Typed => {
+            if entry != DT_REG && !(entry == DT_DIR && k.is_package(name)) { return false }
+            for t in kind.types { if k.is_type(name, entry == DT_DIR, t) { return true } }
+            false
+        }
+    }
+}
+
+priv fn is_finder_alias(path: str) -> bool needs { Darwin } {
+    let .Some(info) = read_xattr(path, "com.apple.FinderInfo") else { return false }
+    info.len() >= 10 && info[8] & 0x80u8 != 0u8
+}
+
+/// Everything after the name. `attrs` spares a `stat` when the listing already had them.
+pub fn Kit.rest_fits(
+    mut k: Kit, q: Query, all_kinds: Vec<KindOf>, f: Folder, name: [u8], entry: u8, attrs: Option<Attrs>,
+    big: std.sync.Mutex<u64>, wanted: () -> bool,
+) -> bool needs { Darwin, std.sys.Process } {
+    let path = f.child(std.text.from_utf8_lossy(name))
+    for p in q.paths {
+        let fits = if p.folders {
+            text_fits(p.text, [s.clone() for s in f.path.split("/") if s != ""], q.keep_case, q.keep_accents)
+        } else {
+            text_fits(p.text, [path.clone()], q.keep_case, q.keep_accents)
+        }
+        if !fits { return false }
+    }
+    if q.needs_attrs() {
+        let a = attrs ?? (stat_link(path) catch { std.os.Errno { code } => { if code != ENOENT { k.unchecked += 1 }; return false } })
+        for t in q.times {
+            let at = match t.field { .Created => a.created, .Opened => a.opened, _ => a.modified }
+            if at < t.from || at >= t.to { return false }
+        }
+        for s in q.sizes {
+            // A folder's own record has a size, but not one anybody means.
+            if entry == DT_DIR || a.size < s.low || a.size > s.high { return false }
+        }
+    }
+    for t in q.kinds {
+        if k.kind_fits(all_kinds[t.kind], path, name, entry) != t.want { return false }
+    }
+    if !q.tags.is_empty() {
+        // Each is the tag's name, a line break and its color.
+        let tags = [t.split("\n")[0].clone() for t in read_strings(path, "com.apple.metadata:_kMDItemUserTags")]
+        for t in q.tags { if !text_fits(t, tags, false, false) { return false } }
+    }
+    if !q.comments.is_empty() {
+        let said = [s.clone() for s in read_strings(path, "com.apple.metadata:kMDItemFinderComment") if s != ""]
+        for t in q.comments { if !text_fits(t, said, false, false) { return false } }
+    }
+    if !q.contents.is_empty() && !(entry == DT_REG && k.contents_fit(q.contents, path, big, wanted)) { return false }
+    for t in q.scripts {
+        if !wanted() { return false }
+        match run_script(t.path, path, wanted) {
+            .Ok(yes) => if yes != t.want { return false }
+            .Err(why) => {
+                k.script_failures += 1
+                if k.script_error == "" { k.script_error = why }
+                return false
+            }
+        }
+    }
+    true
+}
+
+// ---- property lists ----
+
+priv fn read_strings(path: str, name: str) -> Vec<str> needs { Darwin } {
+    let .Some(raw) = read_xattr(path, name) else { return [] }
+    parse_strings(raw)
+}
+
+/// The strings in a binary property list that holds a string or an array of them.
+pub fn parse_strings(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.len() < 40 || !starts(raw, b"bplist00") { return out }
+    let end = raw.len() - 32
+    let offset_size = raw[end + 6].to_u64()
+    let ref_size = raw[end + 7].to_u64()
+    let count = big_endian(raw, end + 8, 8)
+    let top = big_endian(raw, end + 16, 8)
+    let table = big_endian(raw, end + 24, 8)
+    if offset_size == 0 || offset_size > 8 || ref_size == 0 || ref_size > 8 || top >= count || table >= end { return out }
+    if count > (end - table) / offset_size { return out }
+    let at = big_endian(raw, table + top * offset_size, offset_size)
+    if at >= table { return out }
+    if raw[at] >> 4 != 0xAu8 {
+        if plist_string(raw, at, table) is .Some(s) { out.push(s) }
+        return out
+    }
+    let (n, first) = plist_count(raw, at, table)
+    for i in 0..n {
+        let r = first + i * ref_size
+        if r + ref_size > table { break }
+        let id = big_endian(raw, r, ref_size)
+        if id >= count { break }
+        if plist_string(raw, big_endian(raw, table + id * offset_size, offset_size), table) is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+priv fn big_endian(raw: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..size { v = (v << 8) | raw[at + i].to_u64() }
+    v
+}
+
+/// An object's length, and where its contents start.
+priv fn plist_count(raw: [u8], at: u64, limit: u64) -> (u64, u64) {
+    let n = (raw[at] & 0xfu8).to_u64()
+    if n != 15 { return (n, at + 1) }
+    // An integer object follows with the real length.
+    if at + 2 > limit { return (0, limit) }
+    let size = 1u64 << (raw[at + 1] & 0x3u8).to_u64()
+    if at + 2 + size > limit { return (0, limit) }
+    (big_endian(raw, at + 2, size), at + 2 + size)
+}
+
+priv fn plist_string(raw: [u8], at: u64, limit: u64) -> Option<str> {
+    if at >= limit { return .None }
+    let kind = raw[at] >> 4
+    let (n, from) = plist_count(raw, at, limit)
+    if kind == 5u8 && n <= limit - from { return .Some(std.text.from_utf8_lossy(raw[from..from + n])) }
+    if kind == 6u8 && n <= (limit - from) / 2 { return .Some(from_utf16(raw[from..from + n * 2], true)) }
+    .None
+}
+
+priv fn utf16_unit(raw: [u8], i: u64, big: bool) -> u32 {
+    if big { (raw[i].to_u32() << 8) | raw[i + 1].to_u32() } else { (raw[i + 1].to_u32() << 8) | raw[i].to_u32() }
+}
+
+/// Text from UTF-16 bytes; a lone surrogate becomes `U+FFFD`.
+pub fn from_utf16(raw: [u8], big: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let c = utf16_unit(raw, i, big)
+        i += 2
+        if c >= 0xD800u32 && c < 0xE000u32 {
+            let low = if i + 1 < raw.len() { utf16_unit(raw, i, big) } else { 0u32 }
+            if c < 0xDC00u32 && low >= 0xDC00u32 && low < 0xE000u32 {
+                c = 0x1_0000u32 + ((c - 0xD800u32) << 10) + (low - 0xDC00u32)
+                i += 2
+            } else {
+                c = 0xFFFDu32
+            }
+        }
+        out.push_char(std.text.Char(c))
+    }
+    out
+}
+
+// ---- contents ----
+
+priv const WINDOW: u64 = 1024 * 1024
+/// How much of a window the next one repeats, so nothing is missed where two meet.
+priv const OVERLAP: u64 = 64 * 1024
+/// Archives up to this size are searched by every worker at once; larger ones one at a time.
+priv const SMALL_ZIP: u64 = 4 * 1024 * 1024
+priv const LARGE_ZIP: u64 = 128 * 1024 * 1024
+priv const ZIP_ENTRY: u64 = 64 * 1024 * 1024
+
+priv fn is_office(ext: str) -> bool {
+    ext is "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "xltx" | "pptx" | "pptm" | "odt" | "ods" | "odp" | "epub"
+}
+
+/// Which of the content tests have found their text so far.
+priv struct Finds { seen: Vec<bool> }
+
+priv fn Finds.settled(f: Finds, tests: Vec<ContentTest>) -> bool {
+    for i in 0..tests.len() {
+        if f.seen[i] && !tests[i].want { return true }
+        if !f.seen[i] { return false }
+    }
+    true
+}
+
+priv fn Finds.fits(f: Finds, tests: Vec<ContentTest>) -> bool {
+    for i in 0..tests.len() { if f.seen[i] != tests[i].want { return false } }
+    true
+}
+
+priv fn Kit.contents_fit(mut k: Kit, tests: Vec<ContentTest>, path: str, big: std.sync.Mutex<u64>, wanted: () -> bool) -> bool needs { Darwin } {
+    let finds = Finds { seen: [false for _t in tests] }
+    let opened: Option<(i32, Attrs)> = open_regular(path) catch {
+        std.os.Errno { code } => {
+            if code == EDEADLK { k.cloud += 1 } else if code != ENOENT { k.unchecked += 1 }
+            return false
+        }
+    }
+    let .Some((fd, a)) = opened else { k.cloud += 1; return false }
+    defer close_fd(fd)
+    let ext = std.text.ascii_lower_str(std.text.from_utf8_lossy(part_of(path, .Extension)))
+    if ext == "zip" || is_office(ext) {
+        let done = if a.size <= SMALL_ZIP {
+            k.search_zip(tests, mut finds, fd, a.size, is_office(ext), wanted)
+        } else if a.size <= LARGE_ZIP {
+            big.with { mut _held => k.search_zip(tests, mut finds, fd, a.size, is_office(ext), wanted) }
+        } else {
+            false
+        }
+        if !done { k.unchecked += 1; return false }
+        return finds.fits(tests)
+    }
+    let ok = try { k.search_stream(tests, mut finds, fd, wanted)? } catch {
+        std.os.Errno { code } => { if code == EDEADLK { k.cloud += 1 } else { k.unchecked += 1 }; false }
+    }
+    ok && finds.fits(tests)
+}
+
+/// Reads the file window by window. False when the search was called off.
+priv fn Kit.search_stream(mut k: Kit, tests: Vec<ContentTest>, mut finds: Finds, fd: i32, wanted: () -> bool) -> bool needs { Darwin } fails { std.os.Errno } {
+    if k.window.is_empty() { k.window = Vec.filled<u8>(WINDOW, 0u8) }
+    let buf = std.mem.take(mut k.window)
+    defer k.window = move buf
+    let len: u64 = 0
+    // 0 for UTF-8, else 1 for little-endian and 2 for big-endian UTF-16.
+    let wide: u8 = 0u8
+    let first = true
+    loop {
+        if !wanted() { return false }
+        let ended = false
+        while len < WINDOW {
+            let n = read_some(fd, mut buf, len)?
+            if n == 0 { ended = true; break }
+            len += n
+        }
+        if first {
+            if len >= 2 && buf[0] == 0xFFu8 && buf[1] == 0xFEu8 { wide = 1u8 }
+            if len >= 2 && buf[0] == 0xFEu8 && buf[1] == 0xFFu8 { wide = 2u8 }
+            first = false
+        }
+        // A window ends with a whole line where it can, so `$` only matches real line ends.
+        let end = if ended || wide != 0u8 { len } else { line_end(buf[0..len], len - OVERLAP) }
+        search_window(tests, mut finds, buf[0..end], wide, mut k.low)
+        if ended || finds.settled(tests) { return true }
+        // ... and the next begins with one, for `^`. UTF-16 only needs an even start.
+        let from = if wide != 0u8 { len - OVERLAP } else { line_start(buf[0..end], end - OVERLAP) }
+        buf.copy_within(0, from, len - from)
+        len -= from
+    }
+}
+
+/// The last line break in `b[from..]`, or the end.
+priv fn line_end(b: [u8], from: u64) -> u64 {
+    let at = b.len()
+    while at > from {
+        at -= 1
+        if b[at] == '\n' { return at }
+    }
+    b.len()
+}
+
+/// The first line start in the first half of `b[from..]`, or `from`.
+priv fn line_start(b: [u8], from: u64) -> u64 {
+    let limit = from + (b.len() - from) / 2
+    let at = std.bytes.find_byte(b, from, limit, '\n')
+    if at == limit { from } else { at + 1 }
+}
+
+priv fn search_window(tests: Vec<ContentTest>, mut finds: Finds, b: [u8], wide: u8, mut low: Vec<u8>) needs { Darwin } {
+    let lowered = false
+    let zeros = std.bytes.find_byte(b, 0, b.len(), 0u8) < b.len()
+    let plain: Option<str> = .None
+    for i in 0..tests.len() {
+        if finds.seen[i] { continue }
+        let t = tests[i]
+        let ascii = std.bytes.find_non_ascii(t.phrase, 0, t.phrase.len()) == t.phrase.len()
+        if t.regex is .None && ascii {
+            if !lowered {
+                low.clear()
+                low.reserve(b.len())
+                for c in b { low.push(std.text.ascii_lower(c)) }
+                lowered = true
+            }
+            // UTF-16 text is found by its bytes, with or without a byte order mark.
+            finds.seen[i] = has(low, t.phrase) || (zeros && (has(low, widened(t.phrase, false)) || has(low, widened(t.phrase, true))))
+            continue
+        }
+        if wide != 0u8 && plain is .None { plain = .Some(from_utf16(b[0..b.len() / 2 * 2], wide == 2u8)) }
+        let text: [u8] = if plain is .Some(s) { s } else { b }
+        finds.seen[i] = if t.regex is .Some(m) {
+            m.is_match_bytes_at(text, 0)
+        } else {
+            has(folded(std.text.from_utf8_lossy(text), false, true), t.phrase)
+        }
+    }
+}
+
+priv fn widened(ascii: [u8], big: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in ascii {
+        if big { out.push(0u8) }
+        out.push(c)
+        if !big { out.push(0u8) }
+    }
+    out
+}
+
+/// Searches the files in an archive. False when it could not be read whole.
+priv fn Kit.search_zip(mut k: Kit, tests: Vec<ContentTest>, mut finds: Finds, fd: i32, size: u64, office: bool, wanted: () -> bool) -> bool needs { Darwin } {
+    let raw = Vec.filled<u8>(size, 0u8)
+    let n: u64 = 0
+    while n < size {
+        let got = read_some(fd, mut raw, n) catch { std.os.Errno { .. } => return false }
+        if got == 0 { return false }
+        n += got
+    }
+    let options = zip.Options { max_archive_bytes: LARGE_ZIP, max_entry_bytes: ZIP_ENTRY, max_inflated_bytes: std.u64.MAX, ..zip.Options.default() }
+    let .Ok(archive) = try zip.Archive.from_bytes_with(raw, options) else { return false }
+    raw = []
+    for i in 0..archive.entries().len() {
+        if !wanted() { return false }
+        let name = archive.entries()[i].path
+        if name.ends_with("/") || (office && !(name.ends_with(".xml") || name.ends_with("html"))) { continue }
+        let .Ok(body) = try archive.bytes_at(i, options) else { return false }
+        let text = if office { text_of_xml(body) } else { body }
+        search_window(tests, mut finds, text, 0u8, mut k.low)
+        if finds.settled(tests) { return true }
+    }
+    true
+}
+
+/// The text of an XML or HTML document: tags go, and the end of a paragraph, cell or row becomes a
+/// line break.
+pub fn text_of_xml(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let open = std.bytes.find_byte2(b, at, b.len(), '<', '&')
+        push_all(mut out, b[at..open])
+        if open == b.len() { break }
+        if b[open] == '<' {
+            let close = std.bytes.find_byte(b, open, b.len(), '>')
+            let tag = b[open..close]
+            for t in ["</w:p", "</a:p", "</p", "</si", "</row", "</c", "</text:p", "</div", "</h", "</li", "<w:br", "<br"] {
+                if starts(tag, t) { out.push('\n'); break }
+            }
+            if starts(tag, "<w:tab") { out.push('\t') }
+            at = std.num.min(close + 1, b.len())
+        } else {
+            let rest = b[open..b.len()]
+            let known = for (code, c) in [("&amp;", 38u8), ("&lt;", 60u8), ("&gt;", 62u8), ("&quot;", 34u8), ("&apos;", 39u8)] {
+                if starts(rest, code) { out.push(c); at = open + code.len(); break true }
+            } else { false }
+            if !known { out.push('&'); at = open + 1 }
+        }
+    }
+    out
+}
+
+// ---- scripts ----
+
+priv const SCRIPT_NS: u64 = 10_000_000_000
+
+/// Runs the user's script on one item: `SCRIPT PATH`, with no shell in between. Exit status 0 is a
+/// match and 1 is not; anything else, or ten seconds without an answer, is an error.
+priv fn run_script(script: str, path: str, wanted: () -> bool) -> Result<bool, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(script)
+    std.sys.arg(mut cmd, path)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let waited: u64 = 0
+        loop {
+            let step = try child.wait_within(100_000_000)
+            if step is .Ok(.Some(_)) { break }
+            if step is .Err(e) {
+                std.sys.IoChild.abort(move child)
+                return .Err("it could not run (${e.kind})")
+            }
+            waited += 100_000_000
+            if !wanted() || waited >= SCRIPT_NS {
+                std.sys.IoChild.abort(move child)
+                return .Err(if waited >= SCRIPT_NS { "no answer after 10 seconds" } else { "stopped" })
+            }
+        }
+        let out = std.sys.IoChild.close(move child)?
+        match out.status {
+            .Code { code } if code == 0u8 => .Ok(true)
+            .Code { code } if code == 1u8 => .Ok(false)
+            _ => {
+                let said = one_line(out.stderr.trim())
+                .Err(if said == "" { "it ended with ${out.status}" } else { said[0..said.floor_char_boundary(200)].clone() })
+            }
+        }
+    } catch { std.sys.IoError { kind, .. } => .Err("it could not run ($kind)") }
+}

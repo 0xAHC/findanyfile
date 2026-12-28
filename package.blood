@@ -1,0 +1,22 @@
+/// `findanyfile`: a small macOS file search app. Workers walk every folder of every local volume in
+/// parallel, test each item against the rules, and one window shows the matches as a tree.
+Package {
+    name: "findanyfile"
+    version: "0.1.0"
+    entry: "findanyfile.main"
+    toolchain: "0.0.25"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["getfsstat", "sysctlbyname", "searchfs", "fsgetpath", "memmove", "open", "close", "read", "lstat", "fstat", "__getdirentries64", "getattrlistbulk", "getxattr", "setiopolicy_np", "time", "mktime", "localtime_r", "removefile", "strerror_r", "getenv", "CF*", "UTType*", "faf_*"]
+        macos: Link {
+            c_sources: ["mac/shim.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["AppKit", "Quartz", "CoreServices"]
+        }
+    }
+}

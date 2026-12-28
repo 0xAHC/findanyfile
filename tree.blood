@@ -1,0 +1,333 @@
+/// The findings as a folder tree: every match under its ancestor folders, plus the flat list of
+/// rows on show. Nodes never move, so ids stay good while results stream in.
+namespace findanyfile
+
+/// No node, or a node that no row shows.
+pub const NONE: u32 = std.u32.MAX
+pub const ROOT: u32 = 0u32
+
+/// Folders found before this many matches start open; later ones start closed, so a small search
+/// shows everything and a huge one stays browsable. Nothing opens or closes by itself after that.
+pub const AUTO_OPEN: u64 = 200
+
+/// A match with its full path.
+@derive(Eq, Show)
+pub struct Hit {
+    pub path: str
+    pub dir: bool
+}
+
+pub struct Node {
+    pub name: str
+    pub parent: u32
+    pub kids: Vec<u32> = []
+    /// How many of `kids`, from the first, are in display order; the rest wait for `layout`.
+    priv sorted: u32 = 0u32
+    /// Matches in this subtree, itself included.
+    pub count: u32 = 0u32
+    pub dir: bool
+    /// A real finding, rather than a folder shown only to lead to one.
+    pub hit: bool = false
+    pub open: bool = false
+    pub live: bool = true
+}
+
+/// One visible line. A chain of folders that only lead to each other shares a row: `head` is its
+/// first folder and `node` its last, the one the row stands for.
+@derive(Copy, Eq, Show)
+pub struct Row {
+    pub head: u32
+    pub node: u32
+    pub depth: u32
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    /// Node ids by the hash of parent and name, open addressing, a power of two long.
+    priv slots: Vec<u32>
+    /// Slots taken, those of removed nodes included.
+    priv used: u64 = 0
+    pub rows: Vec<Row> = []
+    /// The row showing each node, or `NONE`.
+    priv row_of: Vec<u32> = []
+    /// Sizes asked for with `Calculate folder sizes`.
+    pub sizes: Map<u32, Measured>
+}
+
+pub fn Tree.new() -> Tree {
+    Tree {
+        nodes: [Node { name: "", parent: NONE, dir: true, open: true }]
+        slots: Vec.filled<u32>(1024, NONE)
+        sizes: Map.new()
+    }
+}
+
+/// The number of matches.
+pub fn Tree.count(t: Tree) -> u64 { t.nodes[ROOT].count.to_u64() }
+
+priv fn slot_hash(parent: u32, name: str) -> u64 { std.hash.wyhash(name, parent.to_u64()) }
+
+priv fn Tree.child(t: Tree, parent: u32, name: str) -> Option<u32> {
+    let mask = t.slots.len() - 1
+    let at = slot_hash(parent, name) & mask
+    while t.slots[at] != NONE {
+        let id = t.slots[at]
+        if t.nodes[id].parent == parent && t.nodes[id].live && t.nodes[id].name == name { return .Some(id) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+priv fn Tree.index(mut t: Tree, id: u32) {
+    if (t.used + 1) * 4 > t.slots.len() * 3 {
+        // Removed nodes drop out here.
+        t.slots = Vec.filled<u32>(t.slots.len() * 2, NONE)
+        t.used = 0
+        for i in 1..t.nodes.len() { if t.nodes[i].live && i.to_u32() != id { t.put_slot(i.to_u32()) } }
+    }
+    t.put_slot(id)
+}
+
+priv fn Tree.put_slot(mut t: Tree, id: u32) {
+    let mask = t.slots.len() - 1
+    let at = slot_hash(t.nodes[id].parent, t.nodes[id].name) & mask
+    while t.slots[at] != NONE { at = (at + 1) & mask }
+    t.slots[at] = id
+    t.used += 1
+}
+
+/// The full path of a node.
+pub fn Tree.path(t: Tree, id: u32) -> str {
+    if id == ROOT { return "/" }
+    t.path_from(ROOT, id)
+}
+
+/// `id`'s path below folder `top`, with a leading slash.
+priv fn Tree.path_from(t: Tree, top: u32, id: u32) -> str {
+    let names: Vec<u32> = []
+    let at = id
+    while at != top && at != NONE {
+        names.push(at)
+        at = t.nodes[at].parent
+    }
+    let out = ""
+    while (try names.pop()).ok() is .Some(n) {
+        out.push("/")
+        out.push(t.nodes[n].name)
+    }
+    out
+}
+
+pub fn Tree.find(t: Tree, path: str) -> Option<u32> {
+    if path == "/" { return .Some(ROOT) }
+    if path == "" || path.byte(0) != '/' { return .None }
+    let at = ROOT
+    for name in path[1..].clone().split("/") {
+        let .Some(next) = t.child(at, name) else { return .None }
+        at = next
+    }
+    .Some(at)
+}
+
+/// Whether `id` may be trashed or deleted: only a real, present finding. An ancestor row is
+/// context, and removing it would take files the search never matched.
+pub fn Tree.can_remove(t: Tree, id: u32) -> bool {
+    id != ROOT && id < t.nodes.len() && t.nodes[id].live && t.nodes[id].hit
+}
+
+priv fn attach(mut t: Tree, parent: u32, name: str, dir: bool) -> u32 {
+    let id = t.nodes.len().to_u32()
+    t.nodes.push(Node { name: name.clone(), parent, dir, open: dir && t.count() < AUTO_OPEN })
+    t.index(id)
+    t.nodes[parent].kids.push(id)
+    id
+}
+
+/// The node for the folder at `path`, created with its ancestors when missing. Absolute paths only.
+pub fn Tree.folder(mut t: Tree, path: str) -> u32 {
+    let at = ROOT
+    for name in path.split("/") {
+        if name == "" { continue }
+        at = if t.child(at, name) is .Some(id) { id } else { attach(mut t, at, name, true) }
+    }
+    at
+}
+
+priv fn last_slash(path: str) -> u64 {
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        if path.byte(at) == '/' { return at }
+    }
+    0
+}
+
+/// Adds a match. False when it is already there or is not an absolute path.
+pub fn Tree.add(mut t: Tree, path: str, dir: bool) -> bool {
+    if path.len() < 2 || path.byte(0) != '/' { return false }
+    let cut = last_slash(path)
+    let parent = t.folder(path[0..cut].clone())
+    t.add_in(parent, path[cut + 1..].clone(), dir)
+}
+
+/// Adds a match called `name` in the folder `parent`.
+pub fn Tree.add_in(mut t: Tree, parent: u32, name: str, dir: bool) -> bool {
+    let id = if t.child(parent, name) is .Some(old) { old } else { attach(mut t, parent, name, dir) }
+    if t.nodes[id].hit { return false }
+    t.nodes[id].hit = true
+    let up = id
+    while up != NONE {
+        t.nodes[up].count += 1u32
+        up = t.nodes[up].parent
+    }
+    true
+}
+
+/// What a node sorts by: folders before files, then the name without regard to case.
+@derive(Eq, Ord)
+priv struct Place { file: bool, key: str, name: str }
+
+priv fn Tree.place(t: Tree, id: u32) -> Place {
+    let n = t.nodes[id]
+    Place { file: !n.dir, key: fold_case(n.name), name: n.name.clone() }
+}
+
+/// Puts the new kids of `id` where they belong among the ones already in order.
+priv fn Tree.sort_kids(mut t: Tree, id: u32) {
+    let kids = std.mem.take(mut t.nodes[id].kids)
+    let ready = t.nodes[id].sorted.to_u64()
+    if ready < kids.len() {
+        let fresh = [(t.place(k), k) for k in kids[ready..kids.len()]]
+        fresh.sort_by { a, b => a.0.cmp(b.0) }
+        let merged: Vec<u32> = Vec.with_capacity<u32>(kids.len())
+        let from: u64 = 0
+        for (place, k) in fresh {
+            let to = from + std.slice.partition_point(kids[from..ready], { old => t.place(old) < place })
+            merged.append_copy(kids.slice(from, to))
+            merged.push(k)
+            from = to
+        }
+        merged.append_copy(kids.slice(from, ready))
+        kids = move merged
+    }
+    t.nodes[id].sorted = kids.len().to_u32()
+    t.nodes[id].kids = move kids
+}
+
+/// Takes `id` and everything below it out, with any ancestors that led only there. Returns the
+/// matches removed.
+pub fn Tree.remove(mut t: Tree, id: u32) -> Vec<Hit> {
+    let gone: Vec<Hit> = []
+    if id == ROOT || id >= t.nodes.len() || !t.nodes[id].live { return gone }
+    let count = t.nodes[id].count
+    let up = t.nodes[id].parent
+    while up != NONE {
+        t.nodes[up].count -= count
+        up = t.nodes[up].parent
+    }
+    let top = id
+    let above = t.nodes[id].parent
+    while above != ROOT && !t.nodes[above].hit && t.nodes[above].kids.len() == 1 {
+        top = above
+        above = t.nodes[above].parent
+    }
+    t.sort_kids(above)
+    t.nodes[above].kids.retain { k => k != top }
+    t.nodes[above].sorted = t.nodes[above].kids.len().to_u32()
+    let work: Vec<u32> = [top]
+    while (try work.pop()).ok() is .Some(n) {
+        for k in t.nodes[n].kids { work.push(k) }
+        if t.nodes[n].hit { gone.push(Hit { path: t.path(n), dir: t.nodes[n].dir }) }
+        t.nodes[n].live = false
+        t.nodes[n].kids = []
+        let _ = t.sizes.remove(n)
+    }
+    gone
+}
+
+/// The folder whose row `id` shares: follows folders that lead only to one other folder.
+priv fn chain_end(t: Tree, id: u32) -> u32 {
+    let at = id
+    while !t.nodes[at].hit && t.nodes[at].kids.len() == 1 {
+        let next = t.nodes[at].kids[0]
+        if t.nodes[next].hit || !t.nodes[next].dir { break }
+        at = next
+    }
+    at
+}
+
+/// Lays the open part of the tree out as rows again. Call after any change.
+pub fn Tree.layout(mut t: Tree) {
+    t.rows.clear()
+    t.row_of = Vec.filled<u32>(t.nodes.len(), NONE)
+    // Pending nodes, next on top.
+    let work: Vec<(u32, u32)> = []
+    t.sort_kids(ROOT)
+    push_kids(t, mut work, ROOT, 0u32)
+    while (try work.pop()).ok() is .Some(next) {
+        let (head, depth) = next
+        let node = chain_end(t, head)
+        let row = t.rows.len().to_u32()
+        t.rows.push(Row { head, node, depth })
+        let at = node
+        while at != head {
+            t.row_of[at] = row
+            at = t.nodes[at].parent
+        }
+        t.row_of[head] = row
+        if t.nodes[node].open {
+            t.sort_kids(node)
+            push_kids(t, mut work, node, depth + 1u32)
+        }
+    }
+}
+
+priv fn push_kids(t: Tree, mut work: Vec<(u32, u32)>, id: u32, depth: u32) {
+    let i = t.nodes[id].kids.len()
+    while i > 0 {
+        i -= 1
+        work.push((t.nodes[id].kids[i], depth))
+    }
+}
+
+/// The row that shows `id`, if one does.
+pub fn Tree.row(t: Tree, id: u32) -> Option<u64> {
+    if id >= t.row_of.len() || t.row_of[id] == NONE { return .None }
+    .Some(t.row_of[id].to_u64())
+}
+
+/// The row of `id`, or of the nearest folder above it that is on show.
+pub fn Tree.nearest_row(t: Tree, id: u32) -> Option<u64> {
+    let at = id
+    while at != NONE && at < t.nodes.len() {
+        if t.row(at) is .Some(r) { return .Some(r) }
+        at = t.nodes[at].parent
+    }
+    .None
+}
+
+/// Opens or closes a row. Opening marks its whole chain open, so the folder stays open when a new
+/// match splits the chain; closing marks only the last folder.
+pub fn Tree.set_open(mut t: Tree, row: Row, open: bool) {
+    t.nodes[row.node].open = open
+    let at = row.node
+    while at != row.head {
+        at = t.nodes[at].parent
+        t.nodes[at].open = true
+    }
+}
+
+pub fn Tree.has_kids(t: Tree, id: u32) -> bool { !t.nodes[id].kids.is_empty() }
+
+/// A row's text: `Users/me/Library` for a chain, else the plain name. Control characters,
+/// such as the one ending `Icon\r`, become spaces.
+pub fn Tree.label(t: Tree, row: Row) -> str {
+    if row.head == row.node { return one_line(t.nodes[row.node].name) }
+    one_line(t.path_from(t.nodes[row.head].parent, row.node)[1..])
+}
+
+pub fn one_line(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push_char(if c < 32 || c == 127 { std.text.Char(32u32) } else { std.text.Char(c) }) }
+    out
+}

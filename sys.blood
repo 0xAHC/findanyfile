@@ -1,0 +1,583 @@
+/// The macOS calls behind the search: mounted volumes, directory listings, attributes, text
+/// folding, file types, permanent removal, and the Full Disk Access probe.
+namespace findanyfile
+
+/// libc, callable from the search workers.
+pub shareable extern service Darwin {
+    priv fn count_mounts(none: Option<std.ffi.MutPtr<u8>>, size: i32, flags: i32) -> i32 fails { std.os.Errno } = "getfsstat"
+    priv fn getfsstat(@ptr mut buf: [u8], size: i32, flags: i32) -> i32 fails { std.os.Errno } = "getfsstat"
+    priv fn searchfs(@ptr path: [u8], block: SearchBlock, @ptr mut matches: [u8], script: u32, options: u32, @ptr mut state: [u8]) -> i32 fails { std.os.Errno } = "searchfs"
+    priv fn fsgetpath(@ptr mut buf: [u8], size: std.ffi.CSize, @ptr fsid: [u8], id: u64) -> i64 fails { std.os.Errno } = "fsgetpath"
+    priv fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open"
+    priv fn close(fd: i32) -> i32 = "close"
+    priv fn lstat(@ptr path: [u8], @ptr mut st: [u8]) -> i32 fails { std.os.Errno } = "lstat"
+    priv fn removefile(@ptr path: [u8], state: u64, flags: u32) -> i32 fails { std.os.Errno } = "removefile"
+    priv fn strerror_r(code: i32, @ptr mut buf: [u8], size: std.ffi.CSize) -> i32 = "strerror_r"
+    /// `memmove` of zero bytes returns its destination: the address C needs inside a `SearchBlock`.
+    priv fn address(@ptr mut dst: [u8], @ptr src: [u8], n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memmove"
+    priv fn fstat(fd: i32, @ptr mut st: [u8]) -> i32 fails { std.os.Errno } = "fstat"
+    priv fn read(fd: i32, @ptr mut buf: [u8], size: std.ffi.CSize) -> i64 fails { std.os.Errno } = "read"
+    priv fn getdirentries(fd: i32, @ptr mut buf: [u8], size: std.ffi.CSize, @ptr mut base: [u8]) -> i64 fails { std.os.Errno } = "__getdirentries64"
+    priv fn getattrlistbulk(fd: i32, @ptr attrs: [u8], @ptr mut buf: [u8], size: std.ffi.CSize, options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
+    priv fn getxattr(@ptr path: [u8], @ptr name: [u8], @ptr mut buf: [u8], size: std.ffi.CSize, position: u32, options: i32) -> i64 fails { std.os.Errno } = "getxattr"
+    priv fn setiopolicy(kind: i32, scope_: i32, policy: i32) -> i32 = "setiopolicy_np"
+    priv fn sysctl(@ptr name: [u8], none: Option<std.ffi.MutPtr<u8>>, none2: Option<std.ffi.MutPtr<u8>>, @ptr value: [u8], size: std.ffi.CSize) -> i32 = "sysctlbyname"
+    priv fn time(none: Option<std.ffi.MutPtr<u8>>) -> i64 = "time"
+    priv fn mktime(@ptr mut tm: [u8]) -> i64 = "mktime"
+    priv fn localtime(@ptr time: [u8], @ptr mut tm: [u8]) -> Option<std.ffi.MutPtr<u8>> = "localtime_r"
+
+    // CoreFoundation and Launch Services objects are plain addresses here; 0 is NULL.
+    priv fn cf_string(alloc: u64, @ptr bytes: [u8], len: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes"
+    priv fn cf_mutable_copy(alloc: u64, max: i64, s: u64) -> u64 = "CFStringCreateMutableCopy"
+    priv fn cf_fold(s: u64, options: u64, locale: u64) = "CFStringFold"
+    priv fn cf_normalize(s: u64, form: i64) = "CFStringNormalize"
+    priv fn cf_length(s: u64) -> i64 = "CFStringGetLength"
+    priv fn cf_bytes(s: u64, from: i64, len: i64, encoding: u32, loss: u8, external: u8, @ptr mut buf: [u8], max: i64, @ptr mut used: [u8]) -> i64 = "CFStringGetBytes"
+    priv fn cf_release(s: u64) = "CFRelease"
+    priv fn type_for_tag(class: u64, tag: u64, conforming: u64) -> u64 = "UTTypeCreatePreferredIdentifierForTag"
+    priv fn type_conforms(a: u64, b: u64) -> u8 = "UTTypeConformsTo"
+}
+
+pub const EPERM: i32 = 1
+pub const ENOENT: i32 = 2
+pub const EACCES: i32 = 13
+pub const ENOTDIR: i32 = 20
+pub const ELOOP: i32 = 62
+/// What reading something that lives in the cloud answers after `never_download`.
+pub const EDEADLK: i32 = 11
+
+/// `s` with the NUL byte C expects.
+priv fn cstring(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    b.push(0u8)
+    b
+}
+
+/// The text up to the first NUL in `raw`.
+priv fn text_at(raw: [u8]) -> str {
+    std.text.from_utf8_lossy(raw[0..std.bytes.find_byte(raw, 0, raw.len, 0u8)])
+}
+
+/// The system's own words for an errno.
+pub fn errno_text(code: i32) -> str needs { Darwin } {
+    let buf = Vec.filled<u8>(256, 0u8)
+    let _ = Darwin.strerror_r(code, mut buf, std.ffi.CSize.from_u64(256))
+    text_at(buf)
+}
+
+// ---- volumes ----
+
+/// One mounted file system as `getfsstat` lists it.
+@derive(Eq, Show)
+pub struct Mount {
+    pub path: str
+    pub from: str
+    pub kind: str
+    pub local: bool = true
+    /// How many files and folders it holds.
+    pub items: u64 = 0
+}
+
+/// What a search does with a volume.
+@derive(Copy, Eq, Show)
+pub enum Plan {
+    Search
+    /// The Time Machine disk: every file again for each backup.
+    TimeMachine
+    Network
+}
+
+@derive(Eq, Show)
+pub struct Volume {
+    pub path: str
+    pub name: str
+    /// The file system: `apfs`, `hfs`, ...
+    pub kind: str
+    pub plan: Plan
+    /// How many files and folders it holds, roughly.
+    pub items: u64 = 0
+}
+
+priv const STATFS_BYTES: u64 = 2168
+priv const MNT_LOCAL: u32 = 0x1000u32
+priv const MNT_NOWAIT: i32 = 2
+
+/// Decodes `count` `struct statfs` records.
+pub fn parse_mounts(raw: [u8], count: u64) -> Vec<Mount> {
+    let out: Vec<Mount> = []
+    for i in 0..count {
+        let at = i * STATFS_BYTES
+        if at + STATFS_BYTES > raw.len { break }
+        out.push(Mount {
+            kind: text_at(raw[at + 72..at + 88])
+            path: text_at(raw[at + 88..at + 1112])
+            from: text_at(raw[at + 1112..at + 2136])
+            local: std.bytes.load_u32_le(raw, at + 64) & MNT_LOCAL != 0u32
+            // `f_files` less `f_ffree`.
+            items: std.u64.saturating_sub(std.bytes.load_u64_le(raw, at + 32), std.bytes.load_u64_le(raw, at + 40))
+        })
+    }
+    out
+}
+
+pub fn list_mounts() -> Vec<Mount> needs { Darwin } fails { std.os.Errno } {
+    // Room for volumes mounted between the two calls.
+    let room = Darwin.count_mounts(.None, 0, MNT_NOWAIT)?.to_u64() + 8
+    let raw = Vec.filled<u8>(room * STATFS_BYTES, 0u8)
+    let size = raw.len().to_i32()
+    let n = Darwin.getfsstat(mut raw, size, MNT_NOWAIT)?
+    parse_mounts(raw, n.to_u64())
+}
+
+/// The device behind a mounted snapshot (`com.apple.TimeMachine...@/dev/disk7s2`).
+priv fn snapshot_device(from: str) -> Option<str> {
+    let at = from.find("@/dev/") catch { NotFound {} => return .None }
+    .Some(from[at + 1..].clone())
+}
+
+/// Backups on a Time Machine disk end in `.backup`. Local snapshots of the startup disk end in
+/// `.local`, and must not get that disk skipped.
+priv fn is_backup_snapshot(from: str) -> bool {
+    from.starts_with("com.apple.TimeMachine.") && from.contains(".backup@/dev/")
+}
+
+pub fn volume_name(path: str) -> str {
+    if path == "/" { return "System" }
+    let at: u64 = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..].clone()
+}
+
+/// Which volumes to search and which to name as skipped. `backup_roots` holds the mount points
+/// with a `backup_manifest.plist` at their root.
+pub fn plan_volumes(mounts: Vec<Mount>, backup_roots: Vec<str>) -> Vec<Volume> {
+    let backup_devices: Vec<str> = []
+    for m in mounts {
+        if is_backup_snapshot(m.from) && snapshot_device(m.from) is .Some(dev) { backup_devices.push(dev.clone()) }
+    }
+    let out: Vec<Volume> = []
+    for m in mounts {
+        if m.kind == "devfs" || m.kind == "autofs" || m.from.starts_with("com.apple.TimeMachine.") { continue }
+        let startup = m.path == "/" || m.path.starts_with("/System/Volumes/")
+        let plan: Plan = if !startup && (backup_devices.contains(m.from) || backup_roots.contains(m.path)) {
+            .TimeMachine
+        } else if !m.local {
+            .Network
+        } else {
+            .Search
+        }
+        out.push(Volume { path: m.path.clone(), name: volume_name(m.path), kind: m.kind.clone(), plan, items: m.items })
+    }
+    out
+}
+
+/// Whether anything is at `path`, without following a link there.
+pub fn exists(path: str) -> bool needs { Darwin } { device_of(path) is .Some(_) }
+
+/// `st_dev` of `path` itself.
+pub fn device_of(path: str) -> Option<u32> needs { Darwin } {
+    try { .Some(stat_link(path)?.device) } catch { std.os.Errno { .. } => .None }
+}
+
+pub fn list_volumes() -> Vec<Volume> needs { Darwin } fails { std.os.Errno } {
+    let mounts = list_mounts()?
+    let backups: Vec<str> = []
+    for m in mounts {
+        if m.local && m.path.starts_with("/Volumes/") && exists("${m.path}/backup_manifest.plist") {
+            backups.push(m.path.clone())
+        }
+    }
+    plan_volumes(mounts, backups)
+}
+
+// ---- files and folders ----
+
+pub const DT_DIR: u8 = 4u8
+pub const DT_REG: u8 = 8u8
+pub const DT_LNK: u8 = 10u8
+
+pub const UF_HIDDEN: u32 = 0x8000u32
+/// The contents live in the cloud only.
+pub const SF_DATALESS: u32 = 0x4000_0000u32
+
+/// What `stat` says about an item.
+@derive(Copy, Eq, Show)
+pub struct Attrs {
+    pub device: u32 = 0u32
+    /// A `DT_*` type.
+    pub kind: u8 = 0u8
+    pub flags: u32 = 0u32
+    pub links: u32 = 1u32
+    pub id: u64 = 0
+    pub size: u64 = 0
+    /// Seconds since 1970.
+    pub created: i64 = 0
+    pub modified: i64 = 0
+    pub opened: i64 = 0
+}
+
+priv const STAT_BYTES: u64 = 144
+
+/// Decodes a 64-bit-inode `struct stat`.
+priv fn parse_stat(st: [u8]) -> Attrs {
+    Attrs {
+        device: std.bytes.load_u32_le(st, 0)
+        // `DT_*` is the type nibble of `st_mode`.
+        kind: st[5] >> 4
+        links: st[6].to_u32() | (st[7].to_u32() << 8)
+        id: std.bytes.load_u64_le(st, 8)
+        opened: load_i64(st, 32)
+        modified: load_i64(st, 48)
+        created: load_i64(st, 80)
+        size: std.bytes.load_u64_le(st, 96)
+        flags: std.bytes.load_u32_le(st, 116)
+    }
+}
+
+@overflow(wrap)
+priv fn load_i64(b: [u8], at: u64) -> i64 {
+    let raw = std.bytes.load_u64_le(b, at)
+    if raw >> 63 == 0 { raw.to_i64() } else { -1 - (std.u64.MAX - raw).to_i64() }
+}
+
+/// The attributes of `path` itself, not of what a link there leads to.
+pub fn stat_link(path: str) -> Attrs needs { Darwin } fails { std.os.Errno } {
+    let st = Vec.filled<u8>(STAT_BYTES, 0u8)
+    let _ = Darwin.lstat(cstring(path), mut st)?
+    parse_stat(st)
+}
+
+/// `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`: never waits on a pipe or a device, never follows a link.
+priv const OPEN_SAFE: i32 = 0x0100_0104
+priv const O_DIRECTORY: i32 = 0x0010_0000
+
+/// Opens a folder and says which device it is on. Close the descriptor with `close_fd`.
+pub fn open_folder(path: str) -> (i32, u32) needs { Darwin } fails { std.os.Errno } {
+    let fd = Darwin.open(cstring(path), OPEN_SAFE | O_DIRECTORY)?
+    let st = Vec.filled<u8>(STAT_BYTES, 0u8)
+    let _ = Darwin.fstat(fd, mut st) catch { std.os.Errno { code } => { close_fd(fd); fail std.os.Errno { code } } }
+    (fd, std.bytes.load_u32_le(st, 0))
+}
+
+/// Opens a file for reading, `.None` unless it is a regular file whose contents are on this Mac.
+pub fn open_regular(path: str) -> Option<(i32, Attrs)> needs { Darwin } fails { std.os.Errno } {
+    let fd = Darwin.open(cstring(path), OPEN_SAFE)?
+    let st = Vec.filled<u8>(STAT_BYTES, 0u8)
+    let _ = Darwin.fstat(fd, mut st) catch { std.os.Errno { code } => { close_fd(fd); fail std.os.Errno { code } } }
+    let a = parse_stat(st)
+    if a.kind != DT_REG || a.flags & SF_DATALESS != 0u32 { close_fd(fd); return .None }
+    .Some((fd, a))
+}
+
+pub fn close_fd(fd: i32) needs { Darwin } { let _ = Darwin.close(fd) }
+
+/// Reads into `buf` from `at` on; 0 at the end of the file.
+pub fn read_some(fd: i32, mut buf: Vec<u8>, at: u64) -> u64 needs { Darwin } fails { std.os.Errno } {
+    let room = buf.items.slice_mut(at, buf.len())
+    Darwin.read(fd, mut room, std.ffi.CSize.from_u64(room.len()))?.to_u64()
+}
+
+/// All of a small file, or up to `limit` bytes of it.
+pub fn read_file(path: str, limit: u64) -> Vec<u8> needs { Darwin } fails { std.os.Errno } {
+    let .Some((fd, _a)) = open_regular(path)? else { return [] }
+    defer close_fd(fd)
+    let buf = Vec.filled<u8>(limit, 0u8)
+    let n: u64 = 0
+    while n < limit {
+        let got = read_some(fd, mut buf, n)?
+        if got == 0 { break }
+        n += got
+    }
+    buf.truncate(n)
+    buf
+}
+
+/// Asks the kernel to drop what this process opened first when it needs room (`KERN_RAGE_PROC`).
+/// A walk opens more folders than the kernel keeps track of, and clearing the others out can stall
+/// it for seconds. This also keeps reading a file from changing when it was last opened.
+pub fn read_once() needs { Darwin } {
+    let _ = Darwin.sysctl(cstring("kern.rage_vnode"), .None, .None, [1u8, 0u8, 0u8, 0u8], std.ffi.CSize.from_u64(4))
+}
+
+/// Keeps every read this process makes from downloading files that live in the cloud: they fail
+/// instead.
+pub fn never_download() needs { Darwin } {
+    // IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF
+    let _ = Darwin.setiopolicy(3, 0, 1)
+}
+
+/// An extended attribute, or `.None` when `path` has none by that name.
+pub fn read_xattr(path: str, name: str) -> Option<Vec<u8>> needs { Darwin } {
+    let size: u64 = 4096
+    let c_path = cstring(path)
+    let c_name = cstring(name)
+    while size <= 1024 * 1024 {
+        let buf = Vec.filled<u8>(size, 0u8)
+        let code: i32 = try {
+            // XATTR_NOFOLLOW
+            let n = Darwin.getxattr(c_path, c_name, mut buf, std.ffi.CSize.from_u64(size), 0u32, 1)?
+            buf.truncate(n.to_u64())
+            0
+        } catch { std.os.Errno { code } => code }
+        if code == 0 { return .Some(buf) }
+        if code != ERANGE { return .None }
+        size *= 4
+    }
+    .None
+}
+
+priv const ERANGE: i32 = 34
+
+/// One name in a folder. The name is `raw[name_at..name_end]` of the buffer it was listed into.
+@derive(Eq, Show)
+pub struct Entry {
+    pub name_at: u64
+    pub name_end: u64
+    pub kind: u8
+    pub attrs: Option<Attrs> = .None
+}
+
+/// Lists one open folder, a buffer at a time.
+pub struct Lister {
+    priv buf: Vec<u8>
+    priv base: Vec<u8>
+}
+
+priv const LIST_BYTES: u64 = 128 * 1024
+
+pub fn Lister.new() -> Lister { Lister { buf: Vec.filled<u8>(LIST_BYTES, 0u8), base: Vec.filled<u8>(8, 0u8) } }
+
+/// Names point into this until the next call.
+pub fn Lister.raw(l: Lister) -> [u8] { l.buf }
+
+/// Fills `out` with the next names. False once there are no more after these.
+pub fn Lister.names(mut l: Lister, fd: i32, mut out: Vec<Entry>) -> bool needs { Darwin } fails { std.os.Errno } {
+    out.clear()
+    // The kernel sets this last word to 1 when a listing ends inside the buffer.
+    for i in 0..4 { l.buf[LIST_BYTES - 1 - i] = 0u8 }
+    let n = Darwin.getdirentries(fd, mut l.buf, std.ffi.CSize.from_u64(LIST_BYTES), mut l.base)?.to_u64()
+    parse_names(l.buf[0..n], mut out)
+    n != 0 && l.buf[LIST_BYTES - 4] & 1u8 == 0u8
+}
+
+/// Decodes packed 64-bit `struct dirent` records, leaving out `.` and `..`.
+pub fn parse_names(raw: [u8], mut out: Vec<Entry>) {
+    let at: u64 = 0
+    while at + 21 < raw.len() {
+        let size = raw[at + 16].to_u64() | (raw[at + 17].to_u64() << 8)
+        let len = raw[at + 18].to_u64() | (raw[at + 19].to_u64() << 8)
+        if size < 21 + len || size > raw.len() - at { return }
+        let from = at + 21
+        let dots = raw[from] == '.' && (len == 1 || (len == 2 && raw[from + 1] == '.'))
+        if !dots && len > 0 && std.bytes.load_u64_le(raw, at) != 0 { out.push(Entry { name_at: from, name_end: from + len, kind: raw[at + 20] }) }
+        at += size
+    }
+}
+
+// name, device, type, created, modified, opened, flags, id, and the error of an entry
+priv const BULK_COMMON: u32 = 0xA204_160Bu32
+// link count and data length
+priv const BULK_FILE: u32 = 0x0000_0201u32
+
+/// `names` with the attributes of every entry.
+pub fn Lister.details(mut l: Lister, fd: i32, mut out: Vec<Entry>) -> bool needs { Darwin } fails { std.os.Errno } {
+    out.clear()
+    let ask: Vec<u8> = []
+    push_u32(mut ask, 5u32)
+    push_u32(mut ask, BULK_COMMON)
+    push_u32(mut ask, 0u32)
+    push_u32(mut ask, 0u32)
+    push_u32(mut ask, BULK_FILE)
+    push_u32(mut ask, 0u32)
+    let n = Darwin.getattrlistbulk(fd, ask, mut l.buf, std.ffi.CSize.from_u64(LIST_BYTES), 0)?
+    parse_details(l.buf, n.to_u64(), mut out)
+    n != 0
+}
+
+priv fn push_u32(mut b: Vec<u8>, v: u32) {
+    for i in 0..4u32 { b.push(((v >> (i * 8u32)) & 0xffu32).to_u8()) }
+}
+
+/// Decodes `count` records of `getattrlistbulk`, taking only the attributes each one returned.
+pub fn parse_details(raw: [u8], count: u64, mut out: Vec<Entry>) {
+    let start: u64 = 0
+    for _i in 0..count {
+        if start + 24 > raw.len() { return }
+        let size = std.bytes.load_u32_le(raw, start).to_u64()
+        if size < 24 || size > raw.len() - start { return }
+        let rec = raw[start..start + size]
+        let common = std.bytes.load_u32_le(rec, 4)
+        let file = std.bytes.load_u32_le(rec, 16)
+        let a = Attrs {}
+        let at: u64 = 24
+        let name_at: u64 = 0
+        let name_end: u64 = 0
+        // In the order of the header's list, an entry's error first.
+        for (bit, width) in [
+            (0x2000_0000u32, 4u64), (0x1u32, 8), (0x2u32, 4), (0x8u32, 4), (0x200u32, 16), (0x400u32, 16)
+            (0x1000u32, 16), (0x4_0000u32, 4), (0x200_0000u32, 8)
+        ] {
+            if common & bit == 0u32 { continue }
+            if at + width > size { return }
+            if bit == 0x1u32 {
+                name_at = at + std.bytes.load_u32_le(rec, at).to_u64()
+                name_end = name_at + std.u64.saturating_sub(std.bytes.load_u32_le(rec, at + 4).to_u64(), 1)
+            }
+            if bit == 0x2u32 { a.device = std.bytes.load_u32_le(rec, at) }
+            if bit == 0x8u32 { a.kind = dirent_type(std.bytes.load_u32_le(rec, at)) }
+            if bit == 0x200u32 { a.created = load_i64(rec, at) }
+            if bit == 0x400u32 { a.modified = load_i64(rec, at) }
+            if bit == 0x1000u32 { a.opened = load_i64(rec, at) }
+            if bit == 0x4_0000u32 { a.flags = std.bytes.load_u32_le(rec, at) }
+            if bit == 0x200_0000u32 { a.id = std.bytes.load_u64_le(rec, at) }
+            at += width
+        }
+        if file & 0x1u32 != 0u32 && at + 4 <= size { a.links = std.bytes.load_u32_le(rec, at); at += 4 }
+        if file & 0x200u32 != 0u32 && at + 8 <= size { a.size = std.bytes.load_u64_le(rec, at) }
+        if name_end > name_at && name_end <= size {
+            out.push(Entry { name_at: start + name_at, name_end: start + name_end, kind: a.kind, attrs: .Some(a) })
+        }
+        start += size
+    }
+}
+
+/// A vnode type (`VREG`, `VDIR`, ...) as a `DT_*` type.
+priv fn dirent_type(vnode: u32) -> u8 {
+    match vnode { 1 => DT_REG, 2 => DT_DIR, 3 => 6u8, 4 => 2u8, 5 => DT_LNK, 6 => 12u8, 7 => 1u8, _ => 0u8 }
+}
+
+// ---- text ----
+
+priv fn push_all(mut out: Vec<u8>, more: [u8]) {
+    out.reserve(more.len())
+    for c in more { out.push(c) }
+}
+
+priv const UTF8: u32 = 0x0800_0100u32
+
+priv fn cf_text(s: [u8]) -> u64 needs { Darwin } { Darwin.cf_string(0, s, s.len().to_i64(), UTF8, 0u8) }
+
+/// `text` in the form names are compared in: `é` typed either way is one thing, and case and
+/// accents go unless they matter. Appends to `out`, which it clears first.
+priv fn fold_into(text: [u8], keep_case: bool, keep_accents: bool, mut out: Vec<u8>) needs { Darwin } {
+    out.clear()
+    if std.bytes.find_non_ascii(text, 0, text.len()) == text.len() {
+        if keep_case { push_all(mut out, text) } else { for c in text { out.push(std.text.ascii_lower(c)) } }
+        return
+    }
+    let source = cf_text(text)
+    // Not UTF-8: only an exact match can do.
+    if source == 0 { push_all(mut out, text); return }
+    let s = Darwin.cf_mutable_copy(0, 0, source)
+    // kCFCompareCaseInsensitive, kCFCompareDiacriticInsensitive
+    let options: u64 = (if keep_case { 0 } else { 1 }) | (if keep_accents { 0 } else { 128 })
+    if options != 0 { Darwin.cf_fold(s, options, 0) }
+    // Canonical composition
+    Darwin.cf_normalize(s, 2)
+    let chars = Darwin.cf_length(s)
+    let buf = Vec.filled<u8>(chars.to_u64() * 3 + 1, 0u8)
+    let used = Vec.filled<u8>(8, 0u8)
+    let room = buf.len().to_i64()
+    let _ = Darwin.cf_bytes(s, 0, chars, UTF8, '?', 0u8, mut buf, room, mut used)
+    Darwin.cf_release(s)
+    Darwin.cf_release(source)
+    push_all(mut out, buf[0..std.bytes.load_u64_le(used, 0)])
+}
+
+priv fn folded(text: str, keep_case: bool, keep_accents: bool) -> Vec<u8> needs { Darwin } {
+    let out: Vec<u8> = []
+    fold_into(text, keep_case, keep_accents, mut out)
+    out
+}
+
+pub fn fold_case(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push_char(std.text.fold_char(std.text.Char(c))) }
+    out
+}
+
+// ---- file types ----
+
+/// Whether files (or folders) with extension `ext` are of the uniform type `kind`.
+pub fn is_type(ext: str, folder: bool, kind: str) -> bool needs { Darwin } {
+    let class = cf_text("public.filename-extension")
+    let tag = cf_text(ext)
+    let base = cf_text(if folder { "public.directory" } else { "public.data" })
+    let wanted = cf_text(kind)
+    let found = if tag == 0 { 0 } else { Darwin.type_for_tag(class, tag, base) }
+    let yes = found != 0 && Darwin.type_conforms(found, wanted) != 0u8
+    for s in [class, tag, base, wanted, found] { if s != 0 { Darwin.cf_release(s) } }
+    yes
+}
+
+// ---- dates ----
+
+priv fn tm_field(tm: [u8], i: u64) -> i64 { std.bytes.load_u32_le(tm, i * 4).to_i64() }
+
+/// A moment on the wall clock here.
+@derive(Copy, Eq, Show)
+pub struct Moment {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    pub hour: i64 = 0
+    pub minute: i64 = 0
+    pub second: i64 = 0
+}
+
+/// Seconds since 1970 for a local time. Fields past their range carry over, as in `mktime`.
+pub fn local_seconds(m: Moment) -> i64 needs { Darwin } {
+    // `struct tm` is 56 bytes; what follows these nine fields stays zero.
+    let tm: Vec<u8> = Vec.with_capacity(56)
+    // -1 leaves daylight saving for the system to work out.
+    for v in [m.second, m.minute, m.hour, m.day, m.month - 1, m.year - 1900, 0, 0, -1] { push_u32(mut tm, low32(v)) }
+    tm.resize_u8(56, 0u8)
+    Darwin.mktime(mut tm)
+}
+
+priv fn low32(v: i64) -> u32 { if v >= 0 { (v & 0xffff_ffff).to_u32() } else { std.u32.MAX - (-1 - v).to_u32() } }
+
+pub fn local_moment(seconds: i64) -> Moment needs { Darwin } {
+    let time: Vec<u8> = []
+    let s = std.num.max(seconds, 0).to_u64()
+    push_u32(mut time, (s & 0xffff_ffff).to_u32())
+    push_u32(mut time, (s >> 32).to_u32())
+    let tm = Vec.filled<u8>(56, 0u8)
+    let _ = Darwin.localtime(time, mut tm)
+    Moment {
+        second: tm_field(tm, 0), minute: tm_field(tm, 1), hour: tm_field(tm, 2)
+        day: tm_field(tm, 3), month: tm_field(tm, 4) + 1, year: tm_field(tm, 5) + 1900
+    }
+}
+
+// ---- removing ----
+
+priv const REMOVE_RECURSIVE: u32 = 1u32
+
+/// Permanently removes `path` and, for a folder, everything in it. A symbolic link is removed
+/// itself, never its target, and a mounted volume is refused.
+pub fn delete_forever(path: str) -> Option<str> needs { Darwin } {
+    let parent = std.path.parent(path) catch { NotFound {} => return .Some("Not a removable item.") }
+    let (.Some(own), .Some(outer)) = (device_of(path), device_of(parent)) else { return .Some(errno_text(ENOENT)) }
+    if own != outer { return .Some("This is a volume, not a file or folder.") }
+    try {
+        let _ = Darwin.removefile(cstring(path), 0, REMOVE_RECURSIVE)?
+        .None
+    } catch { std.os.Errno { code } => .Some(errno_text(code)) }
+}
+
+// ---- Full Disk Access ----
+
+/// False only when macOS refuses a location that nothing but Full Disk Access guards.
+pub fn has_full_disk_access(home: str) -> bool needs { Darwin } {
+    for p in ["/Library/Application Support/com.apple.TCC/TCC.db", "$home/Library/Safari"] {
+        let code: i32 = try {
+            let fd = Darwin.open(cstring(p), 0)?
+            let _ = Darwin.close(fd)
+            0
+        } catch { std.os.Errno { code } => code }
+        if code == 0 { return true }
+        if code == EPERM { return false }
+    }
+    true
+}
